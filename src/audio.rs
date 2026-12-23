@@ -3,8 +3,10 @@
 use std::ffi::c_void;
 use std::ptr::NonNull;
 
+use objc2::rc::Retained;
 use objc2_core_audio::*;
 use objc2_core_foundation::{CFRetained, CFString};
+use objc2_foundation::{NSArray, NSString};
 
 fn property_address(selector: u32) -> AudioObjectPropertyAddress {
     scoped_address(selector, kAudioObjectPropertyScopeGlobal)
@@ -125,6 +127,29 @@ pub fn read_string_property(object: AudioObjectID, selector: u32) -> Result<Stri
     // Take ownership of the +1 reference so it is released when `owned` drops.
     let owned = unsafe { CFRetained::from_raw(NonNull::new_unchecked(string_ref as *mut CFString)) };
     Ok(owned.to_string())
+}
+
+/// Reads a CFArray of CFStrings (e.g. the sub-device UIDs of an aggregate). Core Audio hands over a +1 array.
+pub fn read_string_list_property(object: AudioObjectID, selector: u32) -> Result<Vec<String>, String> {
+    let mut address = property_address(selector);
+    let mut array_ref: *const NSArray<NSString> = std::ptr::null();
+    let mut size = std::mem::size_of::<*const NSArray<NSString>>() as u32;
+    let status = unsafe {
+        AudioObjectGetPropertyData(
+            object,
+            NonNull::from(&mut address),
+            0,
+            std::ptr::null(),
+            NonNull::from(&mut size),
+            NonNull::from(&mut array_ref).cast(),
+        )
+    };
+    if status != 0 || array_ref.is_null() {
+        return Err(format!("reading string list {selector:#x} failed: OSStatus {status}"));
+    }
+    // CFArray and NSArray are the same object. Taking the +1 reference releases it when `owned` drops.
+    let owned = unsafe { Retained::from_raw(array_ref as *mut NSArray<NSString>) }.ok_or("empty list")?;
+    Ok(owned.iter().map(|item| item.to_string()).collect())
 }
 
 fn all_audio_processes() -> Result<Vec<AudioObjectID>, String> {

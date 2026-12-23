@@ -72,6 +72,10 @@ fn run() -> Result<(), String> {
             for device in devices::output_devices()? {
                 let volume = devices::volume(device.id).map_or("no volume control".to_string(), |v| format!("{:.0}%", v * 100.0));
                 println!("  {} {:<28} {:?}{}  {volume}", if device.id == default_out { "*" } else { " " }, device.name, device.kind(), if device.is_external() { " external" } else { "" });
+                for inside in devices::sub_devices(device.id) {
+                    let inside_volume = devices::volume(inside.id).map_or("no volume control".to_string(), |v| format!("{:.0}%", v * 100.0));
+                    println!("        - {:<26} {inside_volume}", inside.name);
+                }
             }
             println!("mics:");
             for device in devices::input_devices()? {

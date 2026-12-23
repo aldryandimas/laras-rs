@@ -52,8 +52,19 @@ impl AppSettings {
 }
 
 #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
+#[serde(default)]
 pub struct Settings {
     pub apps: BTreeMap<String, AppSettings>,
+    /// Slider position (0.0 to 1.0) of outputs without a volume control, by device UID. Missing means 100%.
+    pub software_output_volume: BTreeMap<String, f32>,
+}
+
+impl Settings {
+    /// What every app is multiplied by on this output. Square law, like FineTune: slider 50% is gain 0.25.
+    pub fn software_output_gain(&self, device_uid: &str) -> f32 {
+        let slider = self.software_output_volume.get(device_uid).copied().unwrap_or(1.0).clamp(0.0, 1.0);
+        slider * slider
+    }
 }
 
 pub fn default_path() -> Result<PathBuf, String> {
@@ -117,6 +128,21 @@ mod tests {
         assert!(!settings.needs_tap());
         settings.set_volume(0.9);
         assert_eq!(settings.volume, 0.9);
+    }
+
+    #[test]
+    fn software_output_volume_follows_a_square_law_and_defaults_to_full() {
+        let mut settings = Settings::default();
+        assert_eq!(settings.software_output_gain("tv"), 1.0);
+        settings.software_output_volume.insert("tv".to_string(), 0.5);
+        assert_eq!(settings.software_output_gain("tv"), 0.25);
+        assert_eq!(settings.software_output_gain("other"), 1.0);
+    }
+
+    #[test]
+    fn old_settings_files_without_output_volume_still_load() {
+        let settings: Settings = serde_json::from_str(r#"{"apps":{}}"#).unwrap();
+        assert!(settings.software_output_volume.is_empty());
     }
 
     #[test]

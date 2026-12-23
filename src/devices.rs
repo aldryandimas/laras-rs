@@ -3,7 +3,8 @@
 use objc2_core_audio::*;
 
 use crate::audio::{
-    property_size, read_object_list, read_property, read_scoped_property, read_string_property, write_property,
+    property_size, read_object_list, read_property, read_scoped_property, read_string_list_property, read_string_property,
+    write_property,
 };
 
 /// Main volume of a device. Not exported by the bindings (it lives in a deprecated header).
@@ -19,6 +20,7 @@ pub enum DeviceKind {
 #[derive(Clone, Debug)]
 pub struct Device {
     pub id: AudioObjectID,
+    pub uid: String,
     pub name: String,
     pub transport: u32,
 }
@@ -58,8 +60,9 @@ fn devices_with_streams_in(scope: u32) -> Result<Vec<Device>, String> {
         if name.starts_with("Laras") {
             continue; // our own aggregate devices
         }
+        let uid = read_string_property(id, kAudioDevicePropertyDeviceUID).unwrap_or_default();
         let transport: u32 = read_property(id, kAudioDevicePropertyTransportType).unwrap_or(0);
-        devices.push(Device { id, name, transport });
+        devices.push(Device { id, uid, name, transport });
     }
     Ok(devices)
 }
@@ -70,6 +73,23 @@ pub fn output_devices() -> Result<Vec<Device>, String> {
 
 pub fn input_devices() -> Result<Vec<Device>, String> {
     devices_with_streams_in(kAudioObjectPropertyScopeInput)
+}
+
+/// The devices inside a Multi-Output (aggregate) device. Empty for any other device.
+pub fn sub_devices(aggregate_id: AudioObjectID) -> Vec<Device> {
+    if property_size(aggregate_id, kAudioAggregateDevicePropertyFullSubDeviceList, kAudioObjectPropertyScopeGlobal) == 0 {
+        return Vec::new();
+    }
+    let uids = read_string_list_property(aggregate_id, kAudioAggregateDevicePropertyFullSubDeviceList).unwrap_or_default();
+    let outputs = output_devices().unwrap_or_default();
+    // Keep the order of the aggregate, not of the system device list.
+    let mut sub_devices = Vec::new();
+    for uid in uids {
+        if let Some(device) = outputs.iter().find(|device| device.uid == uid) {
+            sub_devices.push(device.clone());
+        }
+    }
+    sub_devices
 }
 
 pub fn default_output() -> Result<AudioObjectID, String> {
@@ -112,8 +132,8 @@ mod tests {
 
     #[test]
     fn only_built_in_devices_are_not_external() {
-        let mac = Device { id: 1, name: "MacBook Speakers".into(), transport: kAudioDeviceTransportTypeBuiltIn };
-        let cam = Device { id: 2, name: "Meeting Cam".into(), transport: kAudioDeviceTransportTypeUSB };
+        let mac = Device { id: 1, uid: String::new(), name: "MacBook Speakers".into(), transport: kAudioDeviceTransportTypeBuiltIn };
+        let cam = Device { id: 2, uid: String::new(), name: "Meeting Cam".into(), transport: kAudioDeviceTransportTypeUSB };
         assert!(!mac.is_external());
         assert!(cam.is_external());
     }

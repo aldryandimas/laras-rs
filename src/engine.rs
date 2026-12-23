@@ -1,7 +1,7 @@
 // The engine: keeps one tap per app that needs it, and nothing for apps at 100%.
 // Reads settings.json (reloads when it changes) and checks running apps twice a second.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
@@ -9,7 +9,8 @@ use std::time::{Duration, Instant, SystemTime};
 use objc2_core_audio::AudioObjectID;
 
 use crate::audio::{default_output_device_uid, describe_processes};
-use crate::settings::{self, Settings};
+use crate::devices;
+use crate::settings::{self, AppSettings, Settings};
 use crate::tap::{start_tap, Tap};
 
 /// How often running apps are scanned. A settings change is picked up sooner (every 100 ms).
@@ -27,6 +28,31 @@ pub fn bundle_matches_app(app_key: &str, process_bundle_id: &str) -> bool {
         return false; // processes without a bundle id must never match
     }
     process_bundle_id == app_key || process_bundle_id.strip_prefix(app_key).is_some_and(|rest| rest.starts_with('.'))
+}
+
+/// Every app the engine looks at: the ones in settings, plus any other app with an audio process
+/// (at default settings), because the software output volume has to reach all of them.
+fn apps_to_manage(settings: &Settings, process_bundle_ids: &[String]) -> BTreeMap<String, AppSettings> {
+    let mut apps = settings.apps.clone();
+    let mut bundle_ids: Vec<&String> = process_bundle_ids.iter().filter(|id| !id.is_empty()).collect();
+    // Sorted, so "com.x" comes before "com.x.helper" and the helper is covered by its app instead of tapped twice.
+    bundle_ids.sort();
+    for bundle_id in bundle_ids {
+        let covered = apps.keys().any(|key| bundle_matches_app(key, bundle_id));
+        if !covered {
+            apps.insert(bundle_id.clone(), AppSettings::default());
+        }
+    }
+    apps
+}
+
+/// Outputs with their own volume control are left alone. The rest get the software volume from settings.
+fn output_gain(settings: &Settings, output_uid: &Option<String>) -> f32 {
+    let has_hardware_volume = devices::default_output().is_ok_and(|id| devices::volume(id).is_some());
+    match output_uid {
+        Some(uid) if !has_hardware_volume => settings.software_output_gain(uid),
+        _ => 1.0,
+    }
 }
 
 struct RunningTap {
@@ -80,14 +106,20 @@ impl Engine {
             }
         };
 
+        let bundle_ids: Vec<String> = processes.iter().map(|process| process.bundle_id.clone()).collect();
+        let apps = apps_to_manage(settings, &bundle_ids);
+        let output_gain = output_gain(settings, &self.output_uid);
+
         // Apps removed from settings lose their tap.
-        let removed: Vec<String> = self.taps.keys().filter(|key| !settings.apps.contains_key(*key)).cloned().collect();
+        let removed: Vec<String> = self.taps.keys().filter(|key| !apps.contains_key(*key)).cloned().collect();
         for key in removed {
             self.taps.remove(&key);
             self.log(&format!("tap off  {key} (removed from settings)"));
         }
 
-        for (key, app) in &settings.apps {
+        for (key, app) in &apps {
+            let gain = app.gain() * output_gain;
+            let needs_tap = app.needs_tap() || output_gain != 1.0;
             let mut process_ids: Vec<AudioObjectID> = processes
                 .iter()
                 .filter(|process| bundle_matches_app(key, &process.bundle_id))
@@ -103,8 +135,8 @@ impl Engine {
                 continue;
             }
 
-            if !app.needs_tap() {
-                self.release_tap_after_grace(key, app.gain());
+            if !needs_tap {
+                self.release_tap_after_grace(key, gain);
                 continue;
             }
             self.at_unity_since.remove(key);
@@ -112,7 +144,7 @@ impl Engine {
             if let Some(running) = self.taps.get(key) {
                 // Helpers that quit are harmless. Only a new process needs a new tap.
                 if process_ids.iter().all(|id| running.process_ids.contains(id)) {
-                    running.tap.set_gain(app.gain());
+                    running.tap.set_gain(gain);
                     continue;
                 }
                 self.taps.remove(key);
@@ -121,9 +153,9 @@ impl Engine {
             if self.retry_after.get(key).is_some_and(|when| Instant::now() < *when) {
                 continue;
             }
-            match start_tap(&process_ids, app.gain()) {
+            match start_tap(&process_ids, gain) {
                 Ok(tap) => {
-                    self.log(&format!("tap on   {key} ({} processes), gain {:.2}", process_ids.len(), app.gain()));
+                    self.log(&format!("tap on   {key} ({} processes), gain {:.2}", process_ids.len(), gain));
                     self.retry_after.remove(key);
                     self.taps.insert(key.clone(), RunningTap { tap, process_ids });
                 }
@@ -186,6 +218,19 @@ mod tests {
         assert!(!bundle_matches_app("com.ardia.browser", "com.ardia.browser2"));
         assert!(!bundle_matches_app("com.ardia.browser", "com.ardia"));
         assert!(!bundle_matches_app("com.ardia.browser", ""));
+    }
+
+    #[test]
+    fn other_audio_apps_are_managed_at_default_settings_and_helpers_are_not_tapped_twice() {
+        let mut settings = Settings::default();
+        settings.apps.insert("com.ardia.browser".to_string(), AppSettings { volume: 0.5, muted: false, boost: 1 });
+        let processes: Vec<String> =
+            ["com.ardia.browser.helper", "com.tv.player.helper", "com.tv.player", "", "com.other"].map(String::from).to_vec();
+        let apps = apps_to_manage(&settings, &processes);
+        let keys: Vec<&String> = apps.keys().collect();
+        assert_eq!(keys, ["com.ardia.browser", "com.other", "com.tv.player"]);
+        assert_eq!(apps["com.ardia.browser"].volume, 0.5);
+        assert_eq!(apps["com.tv.player"], AppSettings::default());
     }
 
     #[test]

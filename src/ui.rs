@@ -14,7 +14,7 @@ use objc2_app_kit::*;
 use objc2_core_audio::AudioObjectID;
 use objc2_foundation::{MainThreadMarker, NSData, NSObject, NSObjectProtocol, NSRectEdge, NSSize, NSString};
 
-use crate::audio::describe_processes;
+use crate::audio::{default_output_device_uid, describe_processes};
 use crate::devices::{self, Device, DeviceKind};
 use crate::engine::{self, bundle_matches_app};
 use crate::settings::{self, AppSettings, Settings};
@@ -115,6 +115,63 @@ fn edit_app(path: &Path, key: &str, change: impl FnOnce(&mut AppSettings)) {
     if let Err(message) = settings::save(path, &settings) {
         eprintln!("could not save settings: {message}");
     }
+}
+
+/// Loads settings, changes the software volume of one output, saves. Same flow as `edit_app`.
+fn edit_software_output_volume(path: &Path, device_uid: &str, slider: f32) {
+    let mut settings = match settings::load(path) {
+        Ok(settings) => settings,
+        Err(message) => {
+            eprintln!("not saving: {message}");
+            return;
+        }
+    };
+    settings.software_output_volume.insert(device_uid.to_string(), slider);
+    if let Err(message) = settings::save(path, &settings) {
+        eprintln!("could not save settings: {message}");
+    }
+}
+
+/// Slider plus percentage, for any volume. `set_volume` gets 0.0 to 1.0 and the 97% snap is already applied.
+fn volume_row(mtm: MainThreadMarker, volume: f32, width: f64, set_volume: impl Fn(f32) + 'static) -> Retained<NSStackView> {
+    let row = horizontal_stack(mtm, 8.0);
+    let percent = label(mtm, &percent_text(volume as f64 * 100.0), 12.0, false, MUTED_TEXT);
+    fix_width(&percent, 40.0);
+    percent.setAlignment(NSTextAlignment::Right);
+    let percent_for_slider = percent.clone();
+    let slider = FlatSlider::new(mtm, volume as f64 * 100.0, false, move |raw| {
+        let shown = if raw >= SNAP_FROM { 100.0 } else { raw };
+        set_volume((shown / 100.0) as f32);
+        percent_for_slider.setStringValue(&NSString::from_str(&percent_text(shown)));
+        shown
+    });
+    row.addArrangedSubview(&slider);
+    row.addArrangedSubview(&percent);
+    slider.heightAnchor().constraintEqualToConstant(24.0).setActive(true);
+    fix_width(&row, width);
+    row
+}
+
+/// One device inside a Multi-Output: its name and its own volume, if it has one.
+fn sub_device_row(mtm: MainThreadMarker, device: &Device, width: f64) -> Retained<NSStackView> {
+    const NAME_WIDTH: f64 = 130.0;
+    let id = device.id;
+    let name = label(mtm, &device.name, 12.0, false, WHITE);
+    fix_width(&name, NAME_WIDTH);
+
+    let row = horizontal_stack(mtm, 8.0);
+    row.addArrangedSubview(&name);
+    match devices::volume(id) {
+        Some(volume) => {
+            let slider_row = volume_row(mtm, volume, width - NAME_WIDTH - 8.0, move |volume| {
+                let _ = devices::set_volume(id, volume);
+            });
+            row.addArrangedSubview(&slider_row);
+        }
+        None => row.addArrangedSubview(&label(mtm, "no volume control", 12.0, false, MUTED_TEXT)),
+    }
+    fix_width(&row, width);
+    row
 }
 
 fn menu_bar_icon() -> Option<Retained<NSImage>> {
@@ -301,30 +358,32 @@ impl Controller {
         }
 
         // Volume of the selected output.
-        let volume_row = horizontal_stack(mtm, 8.0);
         match devices::volume(default_id) {
             Some(volume) => {
-                let percent = label(mtm, &percent_text(volume as f64 * 100.0), 12.0, false, MUTED_TEXT);
-                fix_width(&percent, 40.0);
-                percent.setAlignment(NSTextAlignment::Right);
-                let percent_for_slider = percent.clone();
-                let slider = FlatSlider::new(mtm, volume as f64 * 100.0, false, move |raw| {
-                    let shown = if raw >= SNAP_FROM { 100.0 } else { raw };
-                    let _ = devices::set_volume(default_id, (shown / 100.0) as f32);
-                    percent_for_slider.setStringValue(&NSString::from_str(&percent_text(shown)));
-                    shown
+                let row = volume_row(mtm, volume, width, move |volume| {
+                    let _ = devices::set_volume(default_id, volume);
                 });
-                volume_row.addArrangedSubview(&slider);
-                volume_row.addArrangedSubview(&percent);
-                slider.heightAnchor().constraintEqualToConstant(24.0).setActive(true);
+                stack.addArrangedSubview(&row);
             }
             None => {
-                let note = label(mtm, "This output has no volume control", 12.0, false, MUTED_TEXT);
-                volume_row.addArrangedSubview(&note);
+                // No hardware control (HDMI TV, Multi-Output): the engine lowers every app's gain instead.
+                let device_uid = default_output_device_uid().unwrap_or_default();
+                let settings = settings::load(&self.ivars().settings_path).unwrap_or_default();
+                let volume = settings.software_output_volume.get(&device_uid).copied().unwrap_or(1.0);
+                let path = self.ivars().settings_path.clone();
+                let row = volume_row(mtm, volume, width, move |volume| edit_software_output_volume(&path, &device_uid, volume));
+                stack.addArrangedSubview(&row);
             }
         }
-        fix_width(&volume_row, width);
-        stack.addArrangedSubview(&volume_row);
+
+        // Inside a Multi-Output Device: one volume per device.
+        let sub_devices = devices::sub_devices(default_id);
+        if !sub_devices.is_empty() {
+            stack.addArrangedSubview(&section_label(mtm, "DEVICES IN THIS OUTPUT"));
+            for device in &sub_devices {
+                stack.addArrangedSubview(&sub_device_row(mtm, device, width));
+            }
+        }
         card(mtm, &stack)
     }
 
@@ -482,7 +541,10 @@ impl Controller {
         let reset = {
             let controller = controller.clone();
             FlatButton::new(mtm, "Reset all", false, move || {
-                if let Err(message) = settings::save(&path, &Settings::default()) {
+                // Only the apps are reset: the TV volume is a device setting, not an app one.
+                let mut settings = settings::load(&path).unwrap_or_default();
+                settings.apps.clear();
+                if let Err(message) = settings::save(&path, &settings) {
                     eprintln!("could not reset: {message}");
                 }
                 controller.refresh_later();
@@ -499,7 +561,7 @@ impl Controller {
         footer
     }
 
-    /// Apps to show: windowed apps that are playing sound, plus any app that has settings.
+    /// Apps to show: windowed apps that are playing sound, plus silent ones that still have a changed volume, mute or boost.
     fn apps_to_show(&self, settings: &Settings) -> Vec<(String, String, bool)> {
         let playing_bundles: Vec<String> = describe_processes()
             .unwrap_or_default()
@@ -518,7 +580,8 @@ impl Controller {
             };
             let bundle_id = bundle_id.to_string();
             let is_playing = playing_bundles.iter().any(|playing| bundle_matches_app(&bundle_id, playing));
-            if is_playing || settings.apps.contains_key(&bundle_id) {
+            let has_custom_settings = settings.apps.get(&bundle_id).is_some_and(AppSettings::needs_tap);
+            if is_playing || has_custom_settings {
                 apps.push((bundle_id, name.to_string(), is_playing));
             }
         }
