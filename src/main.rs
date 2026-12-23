@@ -1,4 +1,4 @@
-// Laras (Rust port of FineTune). Phase 2: the volume engine, driven from the command line.
+// Laras (Rust port of FineTune): the menu bar app, and a command line for the same engine.
 //
 //   laras-rs app                     menu bar app (also what you get with no arguments)
 //   laras-rs list                    processes that talk to Core Audio (find bundle ids here)
