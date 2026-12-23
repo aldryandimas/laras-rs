@@ -30,8 +30,10 @@ const POPOVER_WIDTH: f64 = 420.0;
 const SETTINGS_WIDTH: f64 = 440.0;
 const PADDING: f64 = 16.0;
 const CARD_PADDING: f64 = 12.0;
-/// How often the open popover checks whether devices or apps changed.
-const WATCH_EVERY: f64 = 1.0;
+/// How often the open popover looks at the output volume. Devices and apps are checked every
+/// STRUCTURE_CHECK_EVERY ticks, because that check is heavier.
+const WATCH_EVERY: f64 = 0.1;
+const STRUCTURE_CHECK_EVERY: u32 = 10;
 const SNAP_FROM: f64 = 97.0; // the mockup: a slider at 97% or more means 100%
 
 struct ControllerIvars {
@@ -54,6 +56,9 @@ struct ControllerIvars {
     shown_signature: RefCell<String>,
     /// True while the popover is being watched for changes.
     watching: Cell<bool>,
+    watch_ticks: Cell<u32>,
+    /// The slider and percentage of the output volume, kept in step with the real volume while the popover is open.
+    output_volume_ui: RefCell<Option<(Retained<FlatSlider>, Retained<NSTextField>)>>,
     /// Present while the volume keys are taken over (Settings: "Volume keys").
     media_keys: RefCell<Option<MediaKeys>>,
 }
@@ -203,7 +208,7 @@ fn move_priority(path: &Path, present: &[String], uid: &str, is_output: bool, up
 }
 
 /// Slider plus percentage, for any volume. `set_volume` gets 0.0 to 1.0 and the 97% snap is already applied.
-fn volume_row(mtm: MainThreadMarker, volume: f32, width: f64, set_volume: impl Fn(f32) + 'static) -> Retained<NSStackView> {
+fn volume_row(mtm: MainThreadMarker, volume: f32, width: f64, set_volume: impl Fn(f32) + 'static) -> (Retained<NSStackView>, Retained<FlatSlider>, Retained<NSTextField>) {
     let row = horizontal_stack(mtm, 8.0);
     let percent = label(mtm, &percent_text(volume as f64 * 100.0), 12.0, false, MUTED_TEXT);
     fix_width(&percent, 40.0);
@@ -219,7 +224,7 @@ fn volume_row(mtm: MainThreadMarker, volume: f32, width: f64, set_volume: impl F
     row.addArrangedSubview(&percent);
     slider.heightAnchor().constraintEqualToConstant(24.0).setActive(true);
     fix_width(&row, width);
-    row
+    (row, slider, percent)
 }
 
 /// One device inside a Multi-Output: its name and its own volume, if it has one.
@@ -233,7 +238,7 @@ fn sub_device_row(mtm: MainThreadMarker, device: &Device, width: f64) -> Retaine
     row.addArrangedSubview(&name);
     match devices::volume(id) {
         Some(volume) => {
-            let slider_row = volume_row(mtm, volume, width - NAME_WIDTH - 8.0, move |volume| {
+            let (slider_row, _, _) = volume_row(mtm, volume, width - NAME_WIDTH - 8.0, move |volume| {
                 let _ = devices::set_volume(id, volume);
             });
             row.addArrangedSubview(&slider_row);
@@ -315,6 +320,8 @@ impl Controller {
             eq_buttons: RefCell::new(HashMap::new()),
             shown_signature: RefCell::new(String::new()),
             watching: Cell::new(false),
+            watch_ticks: Cell::new(0),
+            output_volume_ui: RefCell::new(None),
             media_keys: RefCell::new(None),
         });
         unsafe { msg_send![super(this), init] }
@@ -375,19 +382,46 @@ impl Controller {
         }
     }
 
-    /// Rebuilds the open popover when a device or an app came or went, so it does not need reopening.
-    /// Not while a mouse button is down (a drag would break) or the EQ panel is open (it would close).
+    /// While the popover is open: keeps the output volume slider in step with the real volume (the volume keys
+    /// change it), and rebuilds the popover when a device or an app came or went, so it does not need reopening.
+    /// Not while a mouse button is down (a drag would break). The rebuild also waits while the EQ panel is open (it would close).
     fn watch_popover_once(&self) {
         let is_shown = self.ivars().popover.get().is_some_and(|popover| popover.isShown());
         if !is_shown {
             self.ivars().watching.set(false);
             return;
         }
-        let idle = NSEvent::pressedMouseButtons() == 0 && self.ivars().eq_popover.borrow().is_none();
-        if idle && self.content_signature() != *self.ivars().shown_signature.borrow() {
-            self.show_content();
+        if NSEvent::pressedMouseButtons() == 0 {
+            self.sync_output_volume();
+            let ticks = self.ivars().watch_ticks.get().wrapping_add(1);
+            self.ivars().watch_ticks.set(ticks);
+            let eq_is_open = self.ivars().eq_popover.borrow().is_some();
+            if ticks % STRUCTURE_CHECK_EVERY == 0 && !eq_is_open && self.content_signature() != *self.ivars().shown_signature.borrow() {
+                self.show_content();
+            }
         }
         self.run_after(sel!(watchPopover), WATCH_EVERY);
+    }
+
+    /// The volume of the default output: its own, or the software slider when it has none.
+    fn current_output_volume(&self) -> f32 {
+        if let Some(volume) = devices::default_output().ok().and_then(devices::volume) {
+            return volume;
+        }
+        let device_uid = default_output_device_uid().unwrap_or_default();
+        let settings = settings::load(&self.ivars().settings_path).unwrap_or_default();
+        settings.software_output_volume.get(&device_uid).copied().unwrap_or(1.0)
+    }
+
+    fn sync_output_volume(&self) {
+        let ui = self.ivars().output_volume_ui.borrow();
+        let Some((slider, percent)) = ui.as_ref() else { return };
+        let volume_now = self.current_output_volume() as f64 * 100.0;
+        if (slider.value() - volume_now).abs() < 0.5 {
+            return;
+        }
+        slider.set_value(volume_now);
+        percent.setStringValue(&NSString::from_str(&percent_text(volume_now)));
     }
 
     /// Everything on the popover that comes and goes by itself: devices, and the apps that are listed.
@@ -668,9 +702,10 @@ impl Controller {
         // Volume of the selected output.
         match devices::volume(default_id) {
             Some(volume) => {
-                let row = volume_row(mtm, volume, width, move |volume| {
+                let (row, slider, percent) = volume_row(mtm, volume, width, move |volume| {
                     let _ = devices::set_volume(default_id, volume);
                 });
+                *self.ivars().output_volume_ui.borrow_mut() = Some((slider, percent));
                 stack.addArrangedSubview(&row);
             }
             None => {
@@ -679,7 +714,8 @@ impl Controller {
                 let settings = settings::load(&self.ivars().settings_path).unwrap_or_default();
                 let volume = settings.software_output_volume.get(&device_uid).copied().unwrap_or(1.0);
                 let path = self.ivars().settings_path.clone();
-                let row = volume_row(mtm, volume, width, move |volume| edit_software_output_volume(&path, &device_uid, volume));
+                let (row, slider, percent) = volume_row(mtm, volume, width, move |volume| edit_software_output_volume(&path, &device_uid, volume));
+                *self.ivars().output_volume_ui.borrow_mut() = Some((slider, percent));
                 stack.addArrangedSubview(&row);
             }
         }

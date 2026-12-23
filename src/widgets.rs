@@ -202,6 +202,16 @@ impl FlatSlider {
         unsafe { msg_send![super(this), init] }
     }
 
+    pub fn value(&self) -> f64 {
+        self.ivars().value.get()
+    }
+
+    /// Moves the knob without calling the handler (the value changed somewhere else, like the volume keys).
+    pub fn set_value(&self, value: f64) {
+        self.ivars().value.set(value);
+        self.setNeedsDisplay(true);
+    }
+
     pub fn set_dimmed(&self, dimmed: bool) {
         self.ivars().dimmed.set(dimmed);
         self.setNeedsDisplay(true);
