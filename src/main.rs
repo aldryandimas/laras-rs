@@ -61,7 +61,8 @@ fn run() -> Result<(), String> {
     match command {
         Some("list") => {
             for process in audio::describe_processes()? {
-                println!("pid {:>6}  {}", process.pid, process.bundle_id);
+                let state = format!("{}{}", if process.is_playing { " playing" } else { "" }, if process.is_capturing { " recording" } else { "" });
+                println!("pid {:>6}  {:<40}{state}  output devices {:?}", process.pid, process.bundle_id, process.output_device_ids);
             }
             Ok(())
         }

@@ -8,9 +8,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 use objc2_core_audio::AudioObjectID;
 
-use crate::audio::{default_output_device_uid, describe_processes};
+use crate::audio::{default_output_device_uid, describe_processes, AudioProcess};
 use crate::devices;
-use crate::settings::{self, AppSettings, Settings};
+use crate::settings::{self, top_priority, AppSettings, Settings};
 use crate::tap::{start_tap, Tap};
 
 /// How often running apps are scanned. A settings change is picked up sooner (every 100 ms).
@@ -34,7 +34,7 @@ pub fn bundle_matches_app(app_key: &str, process_bundle_id: &str) -> bool {
 /// (at default settings), because the software output volume has to reach all of them.
 fn apps_to_manage(settings: &Settings, process_bundle_ids: &[String]) -> BTreeMap<String, AppSettings> {
     let mut apps = settings.apps.clone();
-    let mut bundle_ids: Vec<&String> = process_bundle_ids.iter().filter(|id| !id.is_empty()).collect();
+    let mut bundle_ids: Vec<&String> = process_bundle_ids.iter().filter(|id| !id.is_empty() && !is_system_service(id)).collect();
     // Sorted, so "com.x" comes before "com.x.helper" and the helper is covered by its app instead of tapped twice.
     bundle_ids.sort();
     for bundle_id in bundle_ids {
@@ -55,6 +55,40 @@ fn output_gain(settings: &Settings, output_uid: &Option<String>) -> f32 {
     }
 }
 
+/// Apple services that show up as audio clients but are not apps the user mixes. Compared in lower case,
+/// because macOS 27 reports "com.apple.MediaRemoteUIService" (FineTune #493).
+const SYSTEM_SERVICE_PREFIXES: [&str; 1] = ["com.apple.mediaremote"];
+
+pub fn is_system_service(bundle_id: &str) -> bool {
+    let lowercase = bundle_id.to_lowercase();
+    SYSTEM_SERVICE_PREFIXES.iter().any(|prefix| lowercase.starts_with(prefix))
+}
+
+/// False for a name made only of spaces and invisible marks (macOS 27 names the same service "\u{200E}").
+pub fn has_visible_text(name: &str) -> bool {
+    let invisible = |c: char| {
+        c.is_whitespace() || c.is_control() || matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}' | '\u{FEFF}')
+    };
+    name.chars().any(|c| !invisible(c))
+}
+
+/// Why an app must be left alone right now, or None when it is safe to tap.
+fn leave_untapped_reason(processes: &[&AudioProcess], allowed_output_ids: &[AudioObjectID]) -> Option<&'static str> {
+    // An app that records while it plays is on a call. Re-rendering its sound through our aggregate delays it
+    // past what macOS echo cancellation expects, and macOS then ducks the call very quiet (FineTune #501, #483).
+    if processes.iter().any(|process| process.is_capturing) {
+        return Some("on a call");
+    }
+    // The tap is clocked by the default output. If the app plays somewhere else (a hidden USB device behind a
+    // Bluetooth output), the tap would hear nothing while muting the app (FineTune #491).
+    let known_devices: Vec<&AudioProcess> = processes.iter().copied().filter(|process| !process.output_device_ids.is_empty()).collect();
+    let plays_on_allowed = known_devices.iter().any(|process| process.output_device_ids.iter().any(|id| allowed_output_ids.contains(id)));
+    if !known_devices.is_empty() && !plays_on_allowed {
+        return Some("plays to a device other than the default output");
+    }
+    None
+}
+
 struct RunningTap {
     tap: Tap,
     process_ids: Vec<AudioObjectID>,
@@ -65,6 +99,8 @@ struct Engine {
     output_uid: Option<String>,
     retry_after: HashMap<String, Instant>,
     at_unity_since: HashMap<String, Instant>,
+    known_output_uids: Vec<String>,
+    known_input_uids: Vec<String>,
     started_at: Instant,
 }
 
@@ -84,6 +120,40 @@ impl Engine {
             self.taps.remove(key);
             self.at_unity_since.remove(key);
             self.log(&format!("tap off  {key}"));
+        }
+    }
+
+    /// When a device is plugged in or removed, go to the most wanted one that is present.
+    /// Only on a change of the device list, so switching by hand in System Settings is left alone.
+    fn apply_device_priority(&mut self, settings: &Settings) {
+        let outputs = devices::output_devices().unwrap_or_default();
+        let mut output_uids: Vec<String> = outputs.iter().map(|device| device.uid.clone()).collect();
+        output_uids.sort();
+        if output_uids != self.known_output_uids {
+            self.known_output_uids = output_uids.clone();
+            if let Some(top) = top_priority(&settings.output_priority, &output_uids) {
+                if let Some(device) = outputs.iter().find(|device| &device.uid == top) {
+                    if devices::default_output().ok() != Some(device.id) {
+                        self.log(&format!("output priority: switching to {}", device.name));
+                        let _ = devices::set_default_output(device.id);
+                    }
+                }
+            }
+        }
+
+        let inputs = devices::input_devices().unwrap_or_default();
+        let mut input_uids: Vec<String> = inputs.iter().map(|device| device.uid.clone()).collect();
+        input_uids.sort();
+        if input_uids != self.known_input_uids {
+            self.known_input_uids = input_uids.clone();
+            if let Some(top) = top_priority(&settings.input_priority, &input_uids) {
+                if let Some(device) = inputs.iter().find(|device| &device.uid == top) {
+                    if devices::default_input().ok() != Some(device.id) {
+                        self.log(&format!("mic priority: switching to {}", device.name));
+                        let _ = devices::set_default_input(device.id);
+                    }
+                }
+            }
         }
     }
 
@@ -117,15 +187,27 @@ impl Engine {
             self.log(&format!("tap off  {key} (removed from settings)"));
         }
 
+        let default_output_id = devices::default_output().ok();
+        let mut allowed_output_ids: Vec<AudioObjectID> = default_output_id.into_iter().collect();
+        if let Some(id) = default_output_id {
+            // A Multi-Output may report its devices instead of itself.
+            allowed_output_ids.extend(devices::sub_devices(id).iter().map(|device| device.id));
+        }
+
         for (key, app) in &apps {
             let gain = app.gain() * output_gain;
             let needs_tap = app.needs_tap() || output_gain != 1.0;
-            let mut process_ids: Vec<AudioObjectID> = processes
-                .iter()
-                .filter(|process| bundle_matches_app(key, &process.bundle_id))
-                .map(|process| process.object_id)
-                .collect();
+            let matching: Vec<&AudioProcess> = processes.iter().filter(|process| bundle_matches_app(key, &process.bundle_id)).collect();
+            let mut process_ids: Vec<AudioObjectID> = matching.iter().map(|process| process.object_id).collect();
             process_ids.sort();
+
+            if let Some(reason) = leave_untapped_reason(&matching, &allowed_output_ids) {
+                self.at_unity_since.remove(key);
+                if self.taps.remove(key).is_some() {
+                    self.log(&format!("tap off  {key} ({reason}, left untouched)"));
+                }
+                continue;
+            }
 
             if process_ids.is_empty() {
                 self.at_unity_since.remove(key);
@@ -153,7 +235,10 @@ impl Engine {
             if self.retry_after.get(key).is_some_and(|when| Instant::now() < *when) {
                 continue;
             }
-            match start_tap(&process_ids, gain) {
+            let Some(output_uid) = self.output_uid.clone() else {
+                continue;
+            };
+            match start_tap(&process_ids, &output_uid, gain) {
                 Ok(tap) => {
                     self.log(&format!("tap on   {key} ({} processes), gain {:.2}", process_ids.len(), gain));
                     self.retry_after.remove(key);
@@ -169,7 +254,7 @@ impl Engine {
 }
 
 pub fn run(settings_path: &Path, quit: &AtomicBool) -> Result<(), String> {
-    let mut engine = Engine { taps: HashMap::new(), output_uid: None, retry_after: HashMap::new(), at_unity_since: HashMap::new(), started_at: Instant::now() };
+    let mut engine = Engine { taps: HashMap::new(), output_uid: None, retry_after: HashMap::new(), at_unity_since: HashMap::new(), known_output_uids: Vec::new(), known_input_uids: Vec::new(), started_at: Instant::now() };
     let mut settings = settings::load(settings_path)?;
     let mut settings_modified: Option<SystemTime> = None;
     engine.log(&format!("running, settings: {}", settings_path.display()));
@@ -193,6 +278,7 @@ pub fn run(settings_path: &Path, quit: &AtomicBool) -> Result<(), String> {
         }
         if settings_changed || last_scan.elapsed() >= CHECK_EVERY {
             engine.sync(&settings);
+            engine.apply_device_priority(&settings);
             last_scan = Instant::now();
         }
         std::thread::sleep(SETTINGS_CHECK_EVERY);
@@ -231,6 +317,51 @@ mod tests {
         assert_eq!(keys, ["com.ardia.browser", "com.other", "com.tv.player"]);
         assert_eq!(apps["com.ardia.browser"].volume, 0.5);
         assert_eq!(apps["com.tv.player"], AppSettings::default());
+    }
+
+    fn process(is_capturing: bool, output_device_ids: Vec<AudioObjectID>) -> AudioProcess {
+        AudioProcess { object_id: 1, pid: 1, bundle_id: "com.x".to_string(), is_playing: true, is_capturing, output_device_ids }
+    }
+
+    #[test]
+    fn an_app_that_records_is_on_a_call_and_stays_untapped() {
+        let on_call = process(true, vec![10]);
+        assert_eq!(leave_untapped_reason(&[&on_call], &[10]), Some("on a call"));
+        let only_playing = process(false, vec![10]);
+        assert_eq!(leave_untapped_reason(&[&only_playing], &[10]), None);
+    }
+
+    #[test]
+    fn an_app_playing_to_another_device_stays_untapped() {
+        let hidden_usb = process(false, vec![99]);
+        assert!(leave_untapped_reason(&[&hidden_usb], &[10]).is_some());
+        // one helper on the default output is enough: the tap hears that one
+        let helper_on_default = process(false, vec![10]);
+        assert_eq!(leave_untapped_reason(&[&hidden_usb, &helper_on_default], &[10]), None);
+    }
+
+    #[test]
+    fn an_app_with_unknown_devices_is_tapped_as_before() {
+        let not_playing_yet = process(false, vec![]);
+        assert_eq!(leave_untapped_reason(&[&not_playing_yet], &[10]), None);
+        assert_eq!(leave_untapped_reason(&[], &[10]), None);
+    }
+
+    #[test]
+    fn media_remote_service_is_a_system_service_in_any_letter_case() {
+        assert!(is_system_service("com.apple.MediaRemoteUIService"));
+        assert!(is_system_service("com.apple.mediaremoted"));
+        assert!(!is_system_service("com.apple.Music"));
+        assert!(!is_system_service("com.apple.WebKit.GPU"));
+    }
+
+    #[test]
+    fn a_name_of_invisible_marks_is_not_visible_text() {
+        assert!(!has_visible_text("\u{200E}"));
+        assert!(!has_visible_text(" \u{200B}\u{FEFF} "));
+        assert!(!has_visible_text(""));
+        assert!(has_visible_text("Spotify"));
+        assert!(has_visible_text("\u{200E}Spotify"));
     }
 
     #[test]

@@ -57,6 +57,25 @@ pub struct Settings {
     pub apps: BTreeMap<String, AppSettings>,
     /// Slider position (0.0 to 1.0) of outputs without a volume control, by device UID. Missing means 100%.
     pub software_output_volume: BTreeMap<String, f32>,
+    /// Device UIDs, most wanted first. Choosing a device in Laras moves it to the top.
+    pub output_priority: Vec<String>,
+    pub input_priority: Vec<String>,
+}
+
+/// Puts `uid` at the top of a priority list.
+pub fn move_to_front(priority: &mut Vec<String>, uid: &str) {
+    priority.retain(|known| known != uid);
+    priority.insert(0, uid.to_string());
+}
+
+/// The most wanted device that is plugged in right now.
+pub fn top_priority<'a>(priority: &[String], present: &'a [String]) -> Option<&'a String> {
+    for uid in priority {
+        if let Some(found) = present.iter().find(|candidate| *candidate == uid) {
+            return Some(found);
+        }
+    }
+    None
 }
 
 impl Settings {
@@ -137,6 +156,24 @@ mod tests {
         settings.software_output_volume.insert("tv".to_string(), 0.5);
         assert_eq!(settings.software_output_gain("tv"), 0.25);
         assert_eq!(settings.software_output_gain("other"), 1.0);
+    }
+
+    #[test]
+    fn choosing_a_device_moves_it_to_the_top_once() {
+        let mut priority = vec!["mac".to_string(), "cam".to_string()];
+        move_to_front(&mut priority, "cam");
+        assert_eq!(priority, ["cam", "mac"]);
+        move_to_front(&mut priority, "tv");
+        assert_eq!(priority, ["tv", "cam", "mac"]);
+    }
+
+    #[test]
+    fn top_priority_skips_devices_that_are_not_plugged_in() {
+        let priority: Vec<String> = ["cam", "tv", "mac"].map(String::from).to_vec();
+        let present: Vec<String> = ["mac", "tv"].map(String::from).to_vec();
+        assert_eq!(top_priority(&priority, &present).map(String::as_str), Some("tv"));
+        assert_eq!(top_priority(&priority, &[]), None);
+        assert_eq!(top_priority(&[], &present), None);
     }
 
     #[test]

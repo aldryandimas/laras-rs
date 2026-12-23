@@ -15,7 +15,7 @@ use objc2_core_audio_types::{AudioBufferList, AudioTimeStamp};
 use objc2_core_foundation::CFDictionary;
 use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSString, NSUUID};
 
-use crate::audio::{default_output_device_uid, read_property};
+use crate::audio::read_property;
 use crate::limiter::soft_limit;
 
 type IoBlock = RcBlock<
@@ -139,7 +139,9 @@ pub fn process_audio(input: &AudioBufferList, output: &mut AudioBufferList, gain
     smoothed.store(current.to_bits(), Ordering::Relaxed);
 }
 
-pub fn start_tap(process_ids: &[AudioObjectID], initial_gain: f32) -> Result<Tap, String> {
+/// `output_uid` is the device the engine recorded as the default. Reading it again here could see a different
+/// one if the output switched in between, and the tap would stay on the wrong device.
+pub fn start_tap(process_ids: &[AudioObjectID], output_uid: &str, initial_gain: f32) -> Result<Tap, String> {
     let gain = Arc::new(AtomicU32::new(initial_gain.to_bits()));
     let mut tap = Tap { tap_id: 0, aggregate_id: 0, io_proc_id: None, started: false, _block: None, gain: gain.clone() };
 
@@ -159,8 +161,7 @@ pub fn start_tap(process_ids: &[AudioObjectID], initial_gain: f32) -> Result<Tap
     }
 
     // 2. Aggregate device on the default output, with the tap as input.
-    let output_uid = default_output_device_uid()?;
-    let aggregate = aggregate_description(&output_uid, &tap_uuid.UUIDString().to_string());
+    let aggregate = aggregate_description(output_uid, &tap_uuid.UUIDString().to_string());
     let aggregate_dict: &CFDictionary = unsafe { &*(Retained::as_ptr(&aggregate) as *const CFDictionary) };
     let status = unsafe { AudioHardwareCreateAggregateDevice(aggregate_dict, NonNull::from(&mut tap.aggregate_id)) };
     if status != 0 {

@@ -16,7 +16,7 @@ use objc2_foundation::{MainThreadMarker, NSData, NSObject, NSObjectProtocol, NSR
 
 use crate::audio::{default_output_device_uid, describe_processes};
 use crate::devices::{self, Device, DeviceKind};
-use crate::engine::{self, bundle_matches_app};
+use crate::engine::{self, bundle_matches_app, has_visible_text, is_system_service};
 use crate::settings::{self, AppSettings, Settings};
 use crate::widgets::*;
 
@@ -30,7 +30,7 @@ const SNAP_FROM: f64 = 97.0; // the mockup: a slider at 97% or more means 100%
 struct ControllerIvars {
     settings_path: PathBuf,
     /// Menu item tag -> mic device id, filled when the mic menu opens.
-    mic_ids: RefCell<Vec<AudioObjectID>>,
+    mics: RefCell<Vec<Device>>,
     status_item: OnceCell<Retained<NSStatusItem>>,
     popover: OnceCell<Retained<NSPopover>>,
     engine_thread: RefCell<Option<JoinHandle<()>>>,
@@ -53,11 +53,12 @@ define_class!(
 
         #[unsafe(method(micChosen:))]
         fn mic_chosen(&self, item: &NSMenuItem) {
-            let chosen = self.ivars().mic_ids.borrow().get(item.tag() as usize).copied();
-            if let Some(id) = chosen {
-                if let Err(message) = devices::set_default_input(id) {
+            let chosen = self.ivars().mics.borrow().get(item.tag() as usize).cloned();
+            if let Some(mic) = chosen {
+                if let Err(message) = devices::set_default_input(mic.id) {
                     eprintln!("could not change mic: {message}");
                 }
+                remember_choice(&self.ivars().settings_path, &mic, false);
             }
             self.refresh_later();
         }
@@ -112,6 +113,22 @@ fn edit_app(path: &Path, key: &str, change: impl FnOnce(&mut AppSettings)) {
         }
     };
     change(settings.apps.entry(key.to_string()).or_default());
+    if let Err(message) = settings::save(path, &settings) {
+        eprintln!("could not save settings: {message}");
+    }
+}
+
+/// Loads settings, puts a device at the top of its priority list, saves.
+fn remember_choice(path: &Path, device: &Device, is_output: bool) {
+    let mut settings = match settings::load(path) {
+        Ok(settings) => settings,
+        Err(message) => {
+            eprintln!("not saving: {message}");
+            return;
+        }
+    };
+    let priority = if is_output { &mut settings.output_priority } else { &mut settings.input_priority };
+    settings::move_to_front(priority, &device.uid);
     if let Err(message) = settings::save(path, &settings) {
         eprintln!("could not save settings: {message}");
     }
@@ -200,7 +217,7 @@ impl Controller {
     fn new(mtm: MainThreadMarker, settings_path: PathBuf) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(ControllerIvars {
             settings_path,
-            mic_ids: RefCell::new(Vec::new()),
+            mics: RefCell::new(Vec::new()),
             status_item: OnceCell::new(),
             popover: OnceCell::new(),
             engine_thread: RefCell::new(None),
@@ -389,11 +406,14 @@ impl Controller {
 
     fn build_device_row(&self, mtm: MainThreadMarker, device: &Device, selected: bool) -> Retained<ClickStack> {
         let id = device.id;
+        let chosen = device.clone();
+        let path = self.ivars().settings_path.clone();
         let controller: Retained<Controller> = unsafe { Retained::retain(self as *const Controller as *mut Controller) }.unwrap();
         let row = ClickStack::new(mtm, move || {
             if let Err(message) = devices::set_default_output(id) {
                 eprintln!("could not change output: {message}");
             }
+            remember_choice(&path, &chosen, true);
             controller.refresh_later();
         });
         row.setOrientation(NSUserInterfaceLayoutOrientation::Horizontal);
@@ -445,7 +465,7 @@ impl Controller {
     fn show_mic_menu(&self, mics: &[Device], default_id: AudioObjectID) {
         let mtm = self.mtm();
         let menu = NSMenu::new(mtm);
-        *self.ivars().mic_ids.borrow_mut() = mics.iter().map(|mic| mic.id).collect();
+        *self.ivars().mics.borrow_mut() = mics.to_vec();
         let target: &AnyObject = self;
         for (index, mic) in mics.iter().enumerate() {
             let item = unsafe {
@@ -579,6 +599,9 @@ impl Controller {
                 continue;
             };
             let bundle_id = bundle_id.to_string();
+            if is_system_service(&bundle_id) || !has_visible_text(&name.to_string()) {
+                continue; // would show up as a blank row
+            }
             let is_playing = playing_bundles.iter().any(|playing| bundle_matches_app(&bundle_id, playing));
             let has_custom_settings = settings.apps.get(&bundle_id).is_some_and(AppSettings::needs_tap);
             if is_playing || has_custom_settings {

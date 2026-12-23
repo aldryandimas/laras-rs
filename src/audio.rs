@@ -61,13 +61,17 @@ pub fn property_size(object: AudioObjectID, selector: u32, scope: u32) -> u32 {
 
 /// Reads an array of AudioObjectIDs (device list).
 pub fn read_object_list(object: AudioObjectID, selector: u32) -> Result<Vec<AudioObjectID>, String> {
-    let size = property_size(object, selector, kAudioObjectPropertyScopeGlobal);
+    read_object_list_in_scope(object, selector, kAudioObjectPropertyScopeGlobal)
+}
+
+pub fn read_object_list_in_scope(object: AudioObjectID, selector: u32, scope: u32) -> Result<Vec<AudioObjectID>, String> {
+    let size = property_size(object, selector, scope);
     let count = size as usize / std::mem::size_of::<AudioObjectID>();
     if count == 0 {
         return Ok(Vec::new());
     }
     let mut items = vec![0 as AudioObjectID; count];
-    let mut address = property_address(selector);
+    let mut address = scoped_address(selector, scope);
     let mut size = size;
     let status = unsafe {
         AudioObjectGetPropertyData(
@@ -188,6 +192,10 @@ pub struct AudioProcess {
     pub pid: i32,
     pub bundle_id: String,
     pub is_playing: bool,
+    /// Has a live input stream: the app is on a call or recording.
+    pub is_capturing: bool,
+    /// Devices the app plays to. Can differ from the default output (e.g. a hidden USB device behind a Bluetooth one).
+    pub output_device_ids: Vec<AudioObjectID>,
 }
 
 pub fn describe_processes() -> Result<Vec<AudioProcess>, String> {
@@ -196,7 +204,10 @@ pub fn describe_processes() -> Result<Vec<AudioProcess>, String> {
         let pid: i32 = read_property(object_id, kAudioProcessPropertyPID).unwrap_or(-1);
         let bundle_id = read_string_property(object_id, kAudioProcessPropertyBundleID).unwrap_or_default();
         let is_playing: u32 = read_property(object_id, kAudioProcessPropertyIsRunningOutput).unwrap_or(0);
-        result.push(AudioProcess { object_id, pid, bundle_id, is_playing: is_playing != 0 });
+        let is_capturing: u32 = read_property(object_id, kAudioProcessPropertyIsRunningInput).unwrap_or(0);
+        let output_device_ids =
+            read_object_list_in_scope(object_id, kAudioProcessPropertyDevices, kAudioObjectPropertyScopeOutput).unwrap_or_default();
+        result.push(AudioProcess { object_id, pid, bundle_id, is_playing: is_playing != 0, is_capturing: is_capturing != 0, output_device_ids });
     }
     Ok(result)
 }
