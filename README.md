@@ -14,7 +14,7 @@ Based on FineTune by Ronit Singh. This port keeps the GPL-3.0 license and the or
   (#491, #501, #483, #512, #493). Apps on a call are left untapped.
 - Phase 4: code done, not tried by hand yet. Settings window (footer button): launch at login (SMAppService, bundle only),
   F11/F12 for outputs without a volume control (needs the Accessibility permission, unverified on macOS 27.3, see
-  FineTune #513), and up/down order of the output and mic priority. Scrolling over a slider moves it.
+  FineTune #513), and up/down order of the output and mic priority. Scrolling over a slider moves it. F11/F12 show a small volume panel.
 - Phase 5 (EQ): 10-band EQ per app with FineTune's 20 presets, in a second popover (EQ button on each app card).
   CLI: `laras-rs eq <bundle> flat|<10 dB values>`. Not yet tried on a live call or in the meeting room.
 
@@ -39,7 +39,7 @@ audio level and as a row of gamelan keys. Regenerate with `swift scripts/make-ic
 
 Debug aid: `open --env LARAS_SHOW_POPOVER=1 target/Laras-rs.app` opens the popover at start and keeps it open,
 so it can be screenshotted (`screencapture -l <window id>`). Add `--env LARAS_SHOW_EQ=<bundle id>` to open that
-app's EQ panel too.
+app's EQ panel too. `LARAS_SHOW_SETTINGS=1` opens Settings, `LARAS_SHOW_HUD=1` keeps the volume panel up.
 
 ## Use from the command line (phase 2)
 
@@ -81,6 +81,7 @@ Needs macOS 15.4+ and the audio recording permission for the terminal you run it
 | `src/audio.rs` | reading Core Audio properties |
 | `src/limiter.rs` | soft-knee limiter |
 | `src/login_item.rs` | launch at login (SMAppService) |
+| `src/hud.rs` | the small volume panel shown after F11/F12 |
 | `src/media_keys.rs` | F11/F12 through a CGEventTap, only for outputs without a volume control |
 
 `cargo test` covers the gain math, limiter, settings and process matching.

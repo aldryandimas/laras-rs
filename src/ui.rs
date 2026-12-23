@@ -1094,6 +1094,9 @@ pub fn run_app(settings_path: PathBuf) -> Result<(), String> {
     if settings::load(&controller.ivars().settings_path).unwrap_or_default().media_keys && !controller.set_media_keys(true) {
         eprintln!("volume keys are on in settings but could not start (Accessibility permission?)");
     }
+    if std::env::var("LARAS_SHOW_HUD").is_ok() {
+        crate::hud::show("HDMI TV", 0.5);
+    }
     // Debug aid: open the popover right away, so it can be screenshotted without clicking.
     if std::env::var("LARAS_SHOW_POPOVER").is_ok() {
         if let Some(popover) = controller.ivars().popover.get() {

@@ -59,6 +59,12 @@ fn next_volume(slider: f32, key: &VolumeKey) -> f32 {
     moved.clamp(0.0, 1.0)
 }
 
+fn default_output_name() -> String {
+    let default_id = devices::default_output().unwrap_or(0);
+    let outputs = devices::output_devices().unwrap_or_default();
+    outputs.into_iter().find(|device| device.id == default_id).map_or("Output".to_string(), |device| device.name)
+}
+
 /// True when the key press was ours and must not reach macOS.
 fn handle_media_key(event: &CGEvent) -> bool {
     let Some(ns_event) = NSEvent::eventWithCGEvent(event) else {
@@ -89,10 +95,12 @@ fn handle_media_key(event: &CGEvent) -> bool {
         }
     };
     let slider = settings.software_output_volume.get(&device_uid).copied().unwrap_or(1.0);
-    settings.software_output_volume.insert(device_uid, next_volume(slider, &key));
+    let volume = next_volume(slider, &key);
+    settings.software_output_volume.insert(device_uid, volume);
     if let Err(message) = settings::save(path, &settings) {
         eprintln!("could not save settings: {message}");
     }
+    crate::hud::show(&default_output_name(), volume);
     true
 }
 

@@ -17,6 +17,7 @@ mod audio;
 mod devices;
 mod engine;
 mod eq;
+mod hud;
 mod limiter;
 mod login_item;
 mod media_keys;
