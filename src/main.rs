@@ -18,6 +18,8 @@ mod devices;
 mod engine;
 mod eq;
 mod limiter;
+mod login_item;
+mod media_keys;
 mod settings;
 mod tap;
 mod ui;

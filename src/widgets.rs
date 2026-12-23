@@ -117,6 +117,10 @@ impl FlatButton {
 
 pub struct FlatSliderIvars {
     value: Cell<f64>, // 0 to 100
+    /// Scrolling needs the position before the handler snapped it (the 97% snap would trap a scroll down from 100%).
+    scroll_raw: Cell<f64>,
+    /// The value the last scroll ended on. If `value` differs, a click or drag moved the slider since.
+    scroll_shown: Cell<f64>,
     dimmed: Cell<bool>,
     /// Called while dragging with the raw value. Returns the value to show (e.g. snapped to 100).
     handler: RefCell<Box<dyn Fn(f64) -> f64>>,
@@ -164,6 +168,11 @@ define_class!(
             self.update_from(event);
         }
 
+        #[unsafe(method(scrollWheel:))]
+        fn scroll_wheel(&self, event: &NSEvent) {
+            self.scroll_by(event);
+        }
+
         #[unsafe(method(acceptsFirstMouse:))]
         fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> bool {
             true
@@ -180,6 +189,8 @@ impl FlatSlider {
     pub fn new(mtm: MainThreadMarker, value: f64, dimmed: bool, handler: impl Fn(f64) -> f64 + 'static) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(FlatSliderIvars {
             value: Cell::new(value),
+            scroll_raw: Cell::new(value),
+            scroll_shown: Cell::new(-1.0),
             dimmed: Cell::new(dimmed),
             handler: RefCell::new(Box::new(handler)),
         });
@@ -188,6 +199,24 @@ impl FlatSlider {
 
     pub fn set_dimmed(&self, dimmed: bool) {
         self.ivars().dimmed.set(dimmed);
+        self.setNeedsDisplay(true);
+    }
+
+    /// Scrolling over the slider moves it: up is louder, whatever the "natural scrolling" setting is.
+    fn scroll_by(&self, event: &NSEvent) {
+        let mut delta = event.scrollingDeltaY();
+        if event.isDirectionInvertedFromDevice() {
+            delta = -delta;
+        }
+        // A mouse wheel sends whole steps, a trackpad sends many small ones.
+        let percent_per_unit = if event.hasPreciseScrollingDeltas() { 0.4 } else { 2.0 };
+        let ivars = self.ivars();
+        let start = if ivars.value.get() == ivars.scroll_shown.get() { ivars.scroll_raw.get() } else { ivars.value.get() };
+        let raw = (start + delta * percent_per_unit).clamp(0.0, 100.0);
+        let shown = (ivars.handler.borrow())(raw);
+        ivars.scroll_raw.set(raw);
+        ivars.scroll_shown.set(shown);
+        ivars.value.set(shown);
         self.setNeedsDisplay(true);
     }
 

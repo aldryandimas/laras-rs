@@ -69,12 +69,51 @@ pub struct Settings {
     /// Device UIDs, most wanted first. Choosing a device in Laras moves it to the top.
     pub output_priority: Vec<String>,
     pub input_priority: Vec<String>,
+    /// F11/F12 change the software volume of outputs that have no volume control of their own.
+    pub media_keys: bool,
 }
 
 /// Puts `uid` at the top of a priority list.
 pub fn move_to_front(priority: &mut Vec<String>, uid: &str) {
     priority.retain(|known| known != uid);
     priority.insert(0, uid.to_string());
+}
+
+/// The priority list with every plugged-in device in it, so each one can be moved.
+pub fn complete_priority(priority: &[String], present: &[String]) -> Vec<String> {
+    let mut complete = priority.to_vec();
+    for uid in present {
+        if !complete.contains(uid) {
+            complete.push(uid.clone());
+        }
+    }
+    complete
+}
+
+/// Swaps a device with the nearest plugged-in device above (or below) it.
+/// Devices that are unplugged keep their places, so a TV that is away keeps its rank.
+pub fn move_among_present(priority: &mut [String], present: &[String], uid: &str, up: bool) {
+    let Some(position) = priority.iter().position(|known| known == uid) else {
+        return;
+    };
+    let mut neighbor = position;
+    loop {
+        if up {
+            if neighbor == 0 {
+                return;
+            }
+            neighbor -= 1;
+        } else {
+            neighbor += 1;
+            if neighbor >= priority.len() {
+                return;
+            }
+        }
+        if present.contains(&priority[neighbor]) {
+            priority.swap(position, neighbor);
+            return;
+        }
+    }
 }
 
 /// The most wanted device that is plugged in right now.
@@ -201,6 +240,41 @@ mod tests {
         assert_eq!(top_priority(&priority, &present).map(String::as_str), Some("tv"));
         assert_eq!(top_priority(&priority, &[]), None);
         assert_eq!(top_priority(&[], &present), None);
+    }
+
+    fn uids(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| name.to_string()).collect()
+    }
+
+    #[test]
+    fn plugged_in_devices_missing_from_the_list_are_added_at_the_end() {
+        assert_eq!(complete_priority(&uids(&["tv", "cam"]), &uids(&["mac", "cam"])), uids(&["tv", "cam", "mac"]));
+    }
+
+    #[test]
+    fn moving_a_device_skips_unplugged_ones_and_keeps_their_rank() {
+        let present = uids(&["mac", "cam"]);
+        let mut priority = uids(&["tv", "mac", "cam"]);
+        move_among_present(&mut priority, &present, "cam", true);
+        assert_eq!(priority, uids(&["tv", "cam", "mac"]));
+
+        // the TV is unplugged: moving the Mac up must not jump over it
+        let mut priority = uids(&["tv", "cam", "mac"]);
+        move_among_present(&mut priority, &present, "mac", true);
+        assert_eq!(priority, uids(&["tv", "mac", "cam"]));
+        move_among_present(&mut priority, &present, "cam", false); // already last
+        assert_eq!(priority, uids(&["tv", "mac", "cam"]));
+        move_among_present(&mut priority, &present, "mac", false);
+        assert_eq!(priority, uids(&["tv", "cam", "mac"]));
+    }
+
+    #[test]
+    fn moving_the_first_device_up_or_an_unknown_one_changes_nothing() {
+        let present = uids(&["mac", "cam"]);
+        let mut priority = uids(&["mac", "cam"]);
+        move_among_present(&mut priority, &present, "mac", true);
+        move_among_present(&mut priority, &present, "nope", true);
+        assert_eq!(priority, uids(&["mac", "cam"]));
     }
 
     #[test]

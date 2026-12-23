@@ -12,7 +12,9 @@ Based on FineTune by Ronit Singh. This port keeps the GPL-3.0 license and the or
   last is on top; plugging or unplugging goes to the top present one), software volume for outputs without a volume
   control (HDMI TV, Multi-Output), a volume per device inside a Multi-Output, and fixes for FineTune's macOS 27 bugs
   (#491, #501, #483, #512, #493). Apps on a call are left untapped.
-- Phase 4: not started (Settings window, login item, hotkeys, F11/F12).
+- Phase 4: code done, not tried by hand yet. Settings window (footer button): launch at login (SMAppService, bundle only),
+  F11/F12 for outputs without a volume control (needs the Accessibility permission, unverified on macOS 27.3, see
+  FineTune #513), and up/down order of the output and mic priority. Scrolling over a slider moves it.
 - Phase 5 (EQ): 10-band EQ per app with FineTune's 20 presets, in a second popover (EQ button on each app card).
   CLI: `laras-rs eq <bundle> flat|<10 dB values>`. Not yet tried on a live call or in the meeting room.
 
@@ -25,11 +27,11 @@ open target/Laras-rs.app            # icon appears in the menu bar
 
 Click the icon: one row per app that is playing sound (or has settings), with a slider, Mute and a 1x/2x boost
 button. It edits `settings.json`; the engine runs in a background thread of the same app. The first start asks for
-audio recording permission. Styling, hotkeys, F11/F12 and login item are still phase 4.
+audio recording permission. 
 
 The look follows the mockup in the plan: OUTPUT (device list only when external gear exists, plus volume),
 MIC (same rule), APPS cards with 1x/2x boost and Mute, Reset all. Widgets are drawn by hand in `src/widgets.rs`.
-Settings (hotkeys, login item) are not there yet.
+The Settings button in the footer opens a window with the login item, the volume keys and the device priority order.
 
 Icon: five bars in a symmetric arch. "Laras" is a gamelan tuning, "selaras" means in harmony; the bars read as an
 audio level and as a row of gamelan keys. Regenerate with `swift scripts/make-icon.swift` and
@@ -78,6 +80,8 @@ Needs macOS 15.4+ and the audio recording permission for the terminal you run it
 | `src/devices.rs` | output and mic devices, default device, output volume |
 | `src/audio.rs` | reading Core Audio properties |
 | `src/limiter.rs` | soft-knee limiter |
+| `src/login_item.rs` | launch at login (SMAppService) |
+| `src/media_keys.rs` | F11/F12 through a CGEventTap, only for outputs without a volume control |
 
 `cargo test` covers the gain math, limiter, settings and process matching.
 
