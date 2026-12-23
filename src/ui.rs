@@ -278,10 +278,9 @@ impl Controller {
         let root = NSBox::new(mtm);
         root.setBoxType(NSBoxType::Custom);
         root.setTitlePosition(NSTitlePosition::NoTitle);
-        root.setFillColor(&gray(BLACK));
-        root.setBorderColor(&gray(LINE));
-        root.setBorderWidth(1.0);
-        root.setCornerRadius(14.0);
+        // No fill: the popover's own dark glass shows through, so the desktop behind blurs into it.
+        root.setFillColor(&NSColor::clearColor());
+        root.setBorderWidth(0.0);
         root.setContentViewMargins(NSSize::new(PADDING, PADDING));
         root.setContentView(Some(&column));
         fix_width(&root, POPOVER_WIDTH);

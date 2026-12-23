@@ -13,8 +13,12 @@ pub fn gray(level: u8) -> Retained<NSColor> {
     NSColor::colorWithSRGBRed_green_blue_alpha(level as f64 / 255.0, level as f64 / 255.0, level as f64 / 255.0, 1.0)
 }
 
+/// White at a given opacity: cards and lines that let the glass behind them show through.
+pub fn white_alpha(alpha: f64) -> Retained<NSColor> {
+    NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, alpha)
+}
+
 pub const BLACK: u8 = 0x00;
-pub const CARD: u8 = 0x0D;
 pub const LINE: u8 = 0x26;
 pub const BUTTON_LINE: u8 = 0x40;
 pub const DIM: u8 = 0x55;
@@ -228,13 +232,13 @@ impl ClickStack {
 
 // ---------- plain helpers ----------
 
-/// A card: #0D0D0D fill, #262626 border, radius 10. Put a stack inside with `set_content`.
+/// A card: faint white fill and border over the glass, radius 10. Put a stack inside with `set_content`.
 pub fn card(mtm: MainThreadMarker, content: &NSView) -> Retained<NSBox> {
     let card = NSBox::new(mtm);
     card.setBoxType(NSBoxType::Custom);
     card.setTitlePosition(NSTitlePosition::NoTitle);
-    card.setFillColor(&gray(CARD));
-    card.setBorderColor(&gray(LINE));
+    card.setFillColor(&white_alpha(0.06));
+    card.setBorderColor(&white_alpha(0.14));
     card.setBorderWidth(1.0);
     card.setCornerRadius(10.0);
     card.setContentViewMargins(NSSize::new(12.0, 10.0));
