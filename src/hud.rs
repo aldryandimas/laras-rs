@@ -86,13 +86,14 @@ fn build(mtm: MainThreadMarker) -> Retained<Hud> {
     unsafe { msg_send![super(this), init] }
 }
 
-/// Shows "Device name" over a bar of the volume (0.0 to 1.0) for a moment.
-pub fn show(device_name: &str, volume: f32) {
+/// Shows "Device name" over a bar of the volume (0.0 to 1.0) for a moment. A muted output shows "Muted" and an empty bar.
+pub fn show(device_name: &str, volume: f32, muted: bool) {
     let Some(mtm) = MainThreadMarker::new() else { return };
     let hud = HUD.with(|slot| slot.borrow_mut().get_or_insert_with(|| build(mtm)).clone());
     let ivars = hud.ivars();
-    ivars.title.setStringValue(&NSString::from_str(&format!("{device_name}  {:.0}%", volume * 100.0)));
-    ivars.bar.setStringValue(&NSString::from_str(&bar_text(volume)));
+    let state = if muted { "Muted".to_string() } else { format!("{:.0}%", volume * 100.0) };
+    ivars.title.setStringValue(&NSString::from_str(&format!("{device_name}  {state}")));
+    ivars.bar.setStringValue(&NSString::from_str(&bar_text(if muted { 0.0 } else { volume })));
 
     if let Some(screen) = NSScreen::mainScreen(mtm) {
         let area = screen.visibleFrame();

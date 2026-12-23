@@ -1,4 +1,4 @@
-// F11/F12 (volume up/down) for outputs that have no volume control of their own, like an HDMI TV.
+// F10/F11/F12 (mute, volume down/up) for outputs that have no volume control of their own, like an HDMI TV.
 // For those, macOS shows a crossed-out speaker and does nothing. Here the keys move the software volume.
 // Outputs with a hardware volume are left to macOS: the key press passes through untouched.
 //
@@ -25,6 +25,7 @@ const SYSTEM_DEFINED: u32 = 14;
 const MEDIA_KEY_SUBTYPE: NSEventSubtype = NSEventSubtype(8);
 const KEY_SOUND_UP: i64 = 0;
 const KEY_SOUND_DOWN: i64 = 1;
+const KEY_MUTE: i64 = 7;
 /// One key press moves the slider by 1/16, like the macOS volume keys.
 const STEP: f32 = 1.0 / 16.0;
 
@@ -36,6 +37,7 @@ static TAP_PORT: AtomicPtr<CFMachPort> = AtomicPtr::new(null_mut());
 enum VolumeKey {
     Up,
     Down,
+    Mute,
 }
 
 /// Reads the key and its state from the `data1` of a media key event.
@@ -47,6 +49,7 @@ fn decode(data1: i64) -> Option<(VolumeKey, bool)> {
     match key_code {
         KEY_SOUND_UP => Some((VolumeKey::Up, is_down)),
         KEY_SOUND_DOWN => Some((VolumeKey::Down, is_down)),
+        KEY_MUTE => Some((VolumeKey::Mute, is_down)),
         _ => None,
     }
 }
@@ -55,6 +58,7 @@ fn next_volume(slider: f32, key: &VolumeKey) -> f32 {
     let moved = match key {
         VolumeKey::Up => slider + STEP,
         VolumeKey::Down => slider - STEP,
+        VolumeKey::Mute => slider,
     };
     moved.clamp(0.0, 1.0)
 }
@@ -94,13 +98,19 @@ fn handle_media_key(event: &CGEvent) -> bool {
             return false;
         }
     };
-    let slider = settings.software_output_volume.get(&device_uid).copied().unwrap_or(1.0);
-    let volume = next_volume(slider, &key);
-    settings.software_output_volume.insert(device_uid, volume);
+    let remembered_volume = settings.software_output_volume.get(&device_uid).copied().unwrap_or(1.0);
+    if key == VolumeKey::Mute {
+        settings.toggle_output_mute(&device_uid);
+    } else {
+        // A step starts from the volume the output had before it was muted, and unmutes.
+        settings.set_software_output_slider(&device_uid, next_volume(remembered_volume, &key));
+    }
+    let muted = settings.is_output_muted(&device_uid);
+    let shown_volume = settings.software_output_volume.get(&device_uid).copied().unwrap_or(1.0);
     if let Err(message) = settings::save(path, &settings) {
         eprintln!("could not save settings: {message}");
     }
-    crate::hud::show(&default_output_name(), volume);
+    crate::hud::show(&default_output_name(), shown_volume, muted);
     true
 }
 
@@ -175,11 +185,17 @@ mod tests {
     }
 
     #[test]
+    fn the_mute_key_is_decoded_and_does_not_move_the_slider() {
+        assert_eq!(decode(data1(KEY_MUTE, true)), Some((VolumeKey::Mute, true)));
+        assert_eq!(next_volume(0.5, &VolumeKey::Mute), 0.5);
+    }
+
+    #[test]
     fn other_media_keys_are_ignored() {
-        let mute = 7;
         let brightness = 2;
-        assert_eq!(decode(data1(mute, true)), None);
+        let play_pause = 16;
         assert_eq!(decode(data1(brightness, true)), None);
+        assert_eq!(decode(data1(play_pause, true)), None);
     }
 
     #[test]

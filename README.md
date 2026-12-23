@@ -13,8 +13,8 @@ Based on FineTune by Ronit Singh. This port keeps the GPL-3.0 license and the or
   control (HDMI TV, Multi-Output), a volume per device inside a Multi-Output, and fixes for FineTune's macOS 27 bugs
   (#491, #501, #483, #512, #493). Apps on a call are left untapped.
 - Phase 4: code done, not tried by hand yet. Settings window (footer button): launch at login (SMAppService, bundle only),
-  F11/F12 for outputs without a volume control (needs the Accessibility permission, unverified on macOS 27.3, see
-  FineTune #513), and up/down order of the output and mic priority. Scrolling over a slider moves it. F11/F12 show a small volume panel.
+  F10/F11/F12 (mute, down, up) for outputs without a volume control (needs the Accessibility permission, unverified on macOS 27.3, see
+  FineTune #513), and up/down order of the output and mic priority. Scrolling over a slider moves it. The keys show a small volume panel. Moving the volume unmutes.
 - Phase 5 (EQ): 10-band EQ per app with FineTune's 20 presets, in a second popover (EQ button on each app card).
   CLI: `laras-rs eq <bundle> flat|<10 dB values>`. Not yet tried on a live call or in the meeting room.
 
@@ -82,7 +82,7 @@ Needs macOS 15.4+ and the audio recording permission for the terminal you run it
 | `src/limiter.rs` | soft-knee limiter |
 | `src/login_item.rs` | launch at login (SMAppService) |
 | `src/hud.rs` | the small volume panel shown after F11/F12 |
-| `src/media_keys.rs` | F11/F12 through a CGEventTap, only for outputs without a volume control |
+| `src/media_keys.rs` | F10/F11/F12 through a CGEventTap, only for outputs without a volume control |
 
 `cargo test` covers the gain math, limiter, settings and process matching.
 

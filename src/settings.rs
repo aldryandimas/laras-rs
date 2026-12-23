@@ -69,6 +69,8 @@ pub struct Settings {
     /// Device UIDs, most wanted first. Choosing a device in Laras moves it to the top.
     pub output_priority: Vec<String>,
     pub input_priority: Vec<String>,
+    /// Outputs (device UIDs) that are muted with F10. Only for outputs that use the software volume.
+    pub muted_outputs: Vec<String>,
     /// F11/F12 change the software volume of outputs that have no volume control of their own.
     pub media_keys: bool,
 }
@@ -129,8 +131,34 @@ pub fn top_priority<'a>(priority: &[String], present: &'a [String]) -> Option<&'
 impl Settings {
     /// What every app is multiplied by on this output. Square law, like FineTune: slider 50% is gain 0.25.
     pub fn software_output_gain(&self, device_uid: &str) -> f32 {
-        let slider = self.software_output_volume.get(device_uid).copied().unwrap_or(1.0).clamp(0.0, 1.0);
+        let slider = self.software_output_slider(device_uid);
         slider * slider
+    }
+
+    pub fn is_output_muted(&self, device_uid: &str) -> bool {
+        self.muted_outputs.iter().any(|muted| muted == device_uid)
+    }
+
+    /// Where the slider of an output without a volume control stands. A muted output reads 0.
+    pub fn software_output_slider(&self, device_uid: &str) -> f32 {
+        if self.is_output_muted(device_uid) {
+            return 0.0;
+        }
+        self.software_output_volume.get(device_uid).copied().unwrap_or(1.0).clamp(0.0, 1.0)
+    }
+
+    /// Sets the slider and unmutes: moving the volume means you want to hear it, like on macOS.
+    pub fn set_software_output_slider(&mut self, device_uid: &str, slider: f32) {
+        self.software_output_volume.insert(device_uid.to_string(), slider);
+        self.muted_outputs.retain(|muted| muted != device_uid);
+    }
+
+    pub fn toggle_output_mute(&mut self, device_uid: &str) {
+        if self.is_output_muted(device_uid) {
+            self.muted_outputs.retain(|muted| muted != device_uid);
+        } else {
+            self.muted_outputs.push(device_uid.to_string());
+        }
     }
 }
 
@@ -244,6 +272,27 @@ mod tests {
 
     fn uids(names: &[&str]) -> Vec<String> {
         names.iter().map(|name| name.to_string()).collect()
+    }
+
+    #[test]
+    fn a_muted_output_is_silent_and_remembers_its_volume() {
+        let mut settings = Settings::default();
+        settings.set_software_output_slider("tv", 0.5);
+        settings.toggle_output_mute("tv");
+        assert_eq!(settings.software_output_gain("tv"), 0.0);
+        assert_eq!(settings.software_output_slider("tv"), 0.0);
+        assert_eq!(settings.software_output_gain("other"), 1.0);
+        settings.toggle_output_mute("tv");
+        assert_eq!(settings.software_output_slider("tv"), 0.5);
+    }
+
+    #[test]
+    fn moving_the_volume_unmutes_the_output() {
+        let mut settings = Settings::default();
+        settings.toggle_output_mute("tv");
+        settings.set_software_output_slider("tv", 0.25);
+        assert!(!settings.is_output_muted("tv"));
+        assert_eq!(settings.software_output_slider("tv"), 0.25);
     }
 
     #[test]
