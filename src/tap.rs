@@ -121,7 +121,8 @@ pub fn process_audio(
     equalizer: &mut Equalizer,
 ) {
     let target = f32::from_bits(gain.load(Ordering::Relaxed));
-    let mut current = f32::from_bits(smoothed.load(Ordering::Relaxed));
+    let start_gain = f32::from_bits(smoothed.load(Ordering::Relaxed));
+    let mut end_gain = start_gain;
 
     let input_buffers = unsafe { std::slice::from_raw_parts(input.mBuffers.as_ptr(), input.mNumberBuffers as usize) };
     let output_buffers = unsafe { std::slice::from_raw_parts_mut(output.mBuffers.as_mut_ptr(), output.mNumberBuffers as usize) };
@@ -141,7 +142,7 @@ pub fn process_audio(
         let channels = (inp.mNumberChannels as usize).max(1);
 
         // Every buffer ramps from the same starting gain, so channels stay in step.
-        let mut buffer_gain = current;
+        let mut buffer_gain = start_gain;
         for sample_index in 0..in_samples {
             buffer_gain += (target - buffer_gain) * ramp;
             let sample = unsafe { *in_data.add(sample_index) };
@@ -151,9 +152,9 @@ pub fn process_audio(
         if in_samples < out_samples {
             unsafe { std::ptr::write_bytes(out_data.add(in_samples), 0, out_samples - in_samples) };
         }
-        current = buffer_gain;
+        end_gain = buffer_gain;
     }
-    smoothed.store(current.to_bits(), Ordering::Relaxed);
+    smoothed.store(end_gain.to_bits(), Ordering::Relaxed);
 }
 
 /// `output_uid` is the device the engine recorded as the default. Reading it again here could see a different
@@ -254,6 +255,36 @@ mod tests {
         let mut output = [9.0; 4];
         run(&mut input, &mut output, 0.5);
         assert_eq!(output, [0.25, -0.25, 0.125, 0.0]);
+    }
+
+    /// The same memory layout as an AudioBufferList that holds two buffers (the C type ends in a flexible array).
+    #[repr(C)]
+    struct TwoBufferList {
+        count: u32,
+        buffers: [AudioBuffer; 2],
+    }
+
+    #[test]
+    fn every_buffer_ramps_from_the_same_starting_gain() {
+        // Non-interleaved audio: left and right come as two buffers. While the gain moves, both must get the same ramp.
+        let mut left = [1.0f32; 4];
+        let mut right = [1.0f32; 4];
+        let mut out_left = [0.0f32; 4];
+        let mut out_right = [0.0f32; 4];
+        let buffer = |samples: &mut [f32; 4]| AudioBuffer { mNumberChannels: 1, mDataByteSize: 16, mData: samples.as_mut_ptr() as *mut std::ffi::c_void };
+        let input = TwoBufferList { count: 2, buffers: [buffer(&mut left), buffer(&mut right)] };
+        let mut output = TwoBufferList { count: 2, buffers: [buffer(&mut out_left), buffer(&mut out_right)] };
+
+        let gain_bits = AtomicU32::new(1.0f32.to_bits());
+        let smoothed = AtomicU32::new(0.0f32.to_bits()); // starts silent, ramps up to 1.0
+        let input_list = unsafe { &*(&input as *const TwoBufferList as *const AudioBufferList) };
+        let output_list = unsafe { &mut *(&mut output as *mut TwoBufferList as *mut AudioBufferList) };
+        process_audio(input_list, output_list, &gain_bits, &smoothed, 0.5, &mut flat_equalizer());
+
+        assert_eq!(out_left, out_right);
+        assert!(out_left[0] < out_left[3]); // and it really was ramping
+        // the next call continues from where the ramp ended, not from the start
+        assert_eq!(f32::from_bits(smoothed.load(Ordering::Relaxed)), 0.9375);
     }
 
     #[test]
