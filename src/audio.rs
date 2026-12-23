@@ -93,6 +93,7 @@ pub struct AudioProcess {
     pub object_id: AudioObjectID,
     pub pid: i32,
     pub bundle_id: String,
+    pub is_playing: bool,
 }
 
 pub fn describe_processes() -> Result<Vec<AudioProcess>, String> {
@@ -100,7 +101,8 @@ pub fn describe_processes() -> Result<Vec<AudioProcess>, String> {
     for object_id in all_audio_processes()? {
         let pid: i32 = read_property(object_id, kAudioProcessPropertyPID).unwrap_or(-1);
         let bundle_id = read_string_property(object_id, kAudioProcessPropertyBundleID).unwrap_or_default();
-        result.push(AudioProcess { object_id, pid, bundle_id });
+        let is_playing: u32 = read_property(object_id, kAudioProcessPropertyIsRunningOutput).unwrap_or(0);
+        result.push(AudioProcess { object_id, pid, bundle_id, is_playing: is_playing != 0 });
     }
     Ok(result)
 }

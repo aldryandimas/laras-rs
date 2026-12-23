@@ -12,7 +12,9 @@ use crate::audio::{default_output_device_uid, describe_processes};
 use crate::settings::{self, Settings};
 use crate::tap::{start_tap, Tap};
 
+/// How often running apps are scanned. A settings change is picked up sooner (every 100 ms).
 const CHECK_EVERY: Duration = Duration::from_millis(500);
+const SETTINGS_CHECK_EVERY: Duration = Duration::from_millis(100);
 const RETRY_FAILED_TAP_AFTER: Duration = Duration::from_secs(5);
 
 /// "com.ardia.browser" matches itself and its helpers ("com.ardia.browser.helper"),
@@ -115,13 +117,16 @@ pub fn run(settings_path: &Path, quit: &AtomicBool) -> Result<(), String> {
     let mut settings_modified: Option<SystemTime> = None;
     engine.log(&format!("running, settings: {}", settings_path.display()));
 
+    let mut last_scan = Instant::now() - CHECK_EVERY;
     while !quit.load(Ordering::SeqCst) {
+        let mut settings_changed = false;
         let modified = std::fs::metadata(settings_path).and_then(|meta| meta.modified()).ok();
         if modified != settings_modified {
             match settings::load(settings_path) {
                 Ok(loaded) => {
                     settings = loaded;
                     engine.retry_after.clear();
+                    settings_changed = true;
                     engine.log(&format!("settings loaded ({} apps)", settings.apps.len()));
                 }
                 // Keep the old settings: a typo must not turn into "everyone back to 100%".
@@ -129,8 +134,11 @@ pub fn run(settings_path: &Path, quit: &AtomicBool) -> Result<(), String> {
             }
             settings_modified = modified;
         }
-        engine.sync(&settings);
-        std::thread::sleep(CHECK_EVERY);
+        if settings_changed || last_scan.elapsed() >= CHECK_EVERY {
+            engine.sync(&settings);
+            last_scan = Instant::now();
+        }
+        std::thread::sleep(SETTINGS_CHECK_EVERY);
     }
 
     engine.log("stopping, releasing all taps");

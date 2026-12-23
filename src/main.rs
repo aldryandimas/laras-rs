@@ -1,5 +1,6 @@
 // Laras (Rust port of FineTune). Phase 2: the volume engine, driven from the command line.
 //
+//   laras-rs app                     menu bar app (also what you get with no arguments)
 //   laras-rs list                    processes that talk to Core Audio (find bundle ids here)
 //   laras-rs run                     the engine: taps apps according to settings.json
 //   laras-rs status                  show settings
@@ -15,6 +16,7 @@ mod engine;
 mod limiter;
 mod settings;
 mod tap;
+mod ui;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,7 +29,7 @@ extern "C" fn handle_signal(_signal: i32) {
     QUIT.store(true, Ordering::SeqCst);
 }
 
-const USAGE: &str = "usage: laras-rs list | run | status | set <bundle> <0-1> | mute <bundle> | unmute <bundle> | boost <bundle> <1|2> | reset <bundle>";
+const USAGE: &str = "usage: laras-rs [app] | list | run | status | set <bundle> <0-1> | mute <bundle> | unmute <bundle> | boost <bundle> <1|2> | reset <bundle>";
 
 fn describe(app: &AppSettings) -> String {
     format!("volume {:.0}%  boost {}x  {}", app.volume * 100.0, app.boost, if app.muted { "MUTED" } else { "" })
@@ -105,6 +107,7 @@ fn run() -> Result<(), String> {
             settings.apps.remove(&bundle);
             Ok(format!("{bundle}: reset"))
         }),
+        None | Some("app") => ui::run_app(path),
         _ => Err(USAGE.to_string()),
     }
 }
