@@ -67,19 +67,32 @@ impl Drop for Tap {
     }
 }
 
-/// Builds the aggregate device description: the output device is the clock, the tap is the input.
-fn aggregate_description(output_uid: &str, tap_uuid: &str) -> Retained<NSDictionary<NSString, AnyObject>> {
+/// Builds the aggregate device description: the first output device is the clock, the tap is the input.
+/// Every other output device gets drift compensation, because it runs on its own clock.
+fn aggregate_description(output_uids: &[String], tap_uuid: &str) -> Retained<NSDictionary<NSString, AnyObject>> {
     let text = |value: &str| NSString::from_str(value);
     let key = |value: &std::ffi::CStr| NSString::from_str(value.to_str().unwrap());
     let yes = NSNumber::new_bool(true);
     let no = NSNumber::new_bool(false);
 
-    let sub_device = NSDictionary::from_slices(&[&*key(kAudioSubDeviceUIDKey)], &[&*text(output_uid) as &AnyObject]);
+    let mut sub_device_list = Vec::new();
+    for (position, output_uid) in output_uids.iter().enumerate() {
+        let is_clock = position == 0;
+        let sub_device = if is_clock {
+            NSDictionary::from_slices(&[&*key(kAudioSubDeviceUIDKey)], &[&*text(output_uid) as &AnyObject])
+        } else {
+            NSDictionary::from_slices(
+                &[&*key(kAudioSubDeviceUIDKey), &*key(kAudioSubDeviceDriftCompensationKey)],
+                &[&*text(output_uid) as &AnyObject, &*yes as &AnyObject],
+            )
+        };
+        sub_device_list.push(sub_device);
+    }
     let sub_tap = NSDictionary::from_slices(
         &[&*key(kAudioSubTapUIDKey), &*key(kAudioSubTapDriftCompensationKey)],
         &[&*text(tap_uuid) as &AnyObject, &*yes as &AnyObject],
     );
-    let sub_devices = NSArray::from_retained_slice(&[sub_device]);
+    let sub_devices = NSArray::from_retained_slice(&sub_device_list);
     let sub_taps = NSArray::from_retained_slice(&[sub_tap]);
     let aggregate_uid = NSUUID::new().UUIDString();
 
@@ -98,8 +111,8 @@ fn aggregate_description(output_uid: &str, tap_uuid: &str) -> Retained<NSDiction
         &[
             &*text("Laras-rs") as &AnyObject,
             &*aggregate_uid as &AnyObject,
-            &*text(output_uid) as &AnyObject,
-            &*text(output_uid) as &AnyObject,
+            &*text(&output_uids[0]) as &AnyObject,
+            &*text(&output_uids[0]) as &AnyObject,
             &*yes as &AnyObject,
             &*no as &AnyObject,
             &*yes as &AnyObject,
@@ -110,6 +123,8 @@ fn aggregate_description(output_uid: &str, tap_uuid: &str) -> Retained<NSDiction
 }
 
 /// Copies tapped audio to the output: EQ, then the gain, then the limiter.
+/// With several output devices the aggregate has more output buffers than input buffers. The extra ones get a copy
+/// of the finished sound, so the EQ and the gain run once and every device plays exactly the same.
 /// Runs on the audio thread: no allocation, no locks, only atomics.
 /// `ramp` is how much of the gap to the target gain is closed per sample.
 pub fn process_audio(
@@ -133,6 +148,9 @@ pub fn process_audio(
         if out_data.is_null() {
             continue;
         }
+        if index >= input_buffers.len() && !input_buffers.is_empty() {
+            continue; // an extra device, copied below
+        }
         let Some(inp) = input_buffers.get(index).filter(|buffer| !buffer.mData.is_null()) else {
             unsafe { std::ptr::write_bytes(out_data, 0, out_samples) };
             continue;
@@ -155,11 +173,29 @@ pub fn process_audio(
         end_gain = buffer_gain;
     }
     smoothed.store(end_gain.to_bits(), Ordering::Relaxed);
+
+    // ponytail: assumes every device lays its buffers out like the first one (all interleaved, or all one per channel).
+    for index in input_buffers.len()..output_buffers.len() {
+        if input_buffers.is_empty() {
+            break; // nothing to copy from, those buffers were already silenced
+        }
+        let (finished, extra) = output_buffers.split_at_mut(index);
+        let source = &finished[index % input_buffers.len()];
+        let copy = &mut extra[0];
+        if source.mData.is_null() || copy.mData.is_null() {
+            continue;
+        }
+        let bytes = (source.mDataByteSize as usize).min(copy.mDataByteSize as usize);
+        unsafe {
+            std::ptr::copy_nonoverlapping(source.mData as *const u8, copy.mData as *mut u8, bytes);
+            std::ptr::write_bytes((copy.mData as *mut u8).add(bytes), 0, copy.mDataByteSize as usize - bytes);
+        }
+    }
 }
 
-/// `output_uid` is the device the engine recorded as the default. Reading it again here could see a different
-/// one if the output switched in between, and the tap would stay on the wrong device.
-pub fn start_tap(process_ids: &[AudioObjectID], output_uid: &str, initial_gain: f32, initial_eq: &[f32; BAND_COUNT]) -> Result<Tap, String> {
+/// `output_uids` are the devices the engine decided on (at least one). Reading the default again here could see a
+/// different one if the output switched in between, and the tap would stay on the wrong device.
+pub fn start_tap(process_ids: &[AudioObjectID], output_uids: &[String], initial_gain: f32, initial_eq: &[f32; BAND_COUNT]) -> Result<Tap, String> {
     let gain = Arc::new(AtomicU32::new(initial_gain.to_bits()));
     let eq_gains = Arc::new(shared_band_gains(initial_eq));
     let mut tap = Tap { tap_id: 0, aggregate_id: 0, io_proc_id: None, started: false, _block: None, gain: gain.clone(), eq_gains: eq_gains.clone() };
@@ -179,8 +215,11 @@ pub fn start_tap(process_ids: &[AudioObjectID], output_uid: &str, initial_gain: 
         return Err(format!("AudioHardwareCreateProcessTap failed: OSStatus {status} (audio recording permission?)"));
     }
 
-    // 2. Aggregate device on the default output, with the tap as input.
-    let aggregate = aggregate_description(output_uid, &tap_uuid.UUIDString().to_string());
+    // 2. Aggregate device on the output devices, with the tap as input.
+    if output_uids.is_empty() {
+        return Err("no output device".to_string());
+    }
+    let aggregate = aggregate_description(output_uids, &tap_uuid.UUIDString().to_string());
     let aggregate_dict: &CFDictionary = unsafe { &*(Retained::as_ptr(&aggregate) as *const CFDictionary) };
     let status = unsafe { AudioHardwareCreateAggregateDevice(aggregate_dict, NonNull::from(&mut tap.aggregate_id)) };
     if status != 0 {
@@ -285,6 +324,51 @@ mod tests {
         assert!(out_left[0] < out_left[3]); // and it really was ramping
         // the next call continues from where the ramp ended, not from the start
         assert_eq!(f32::from_bits(smoothed.load(Ordering::Relaxed)), 0.9375);
+    }
+
+    #[test]
+    fn extra_output_devices_play_a_copy_of_the_finished_sound() {
+        // One input buffer (the tap), two output buffers (two devices).
+        let mut tap_audio = [0.5f32, -0.5, 0.25, 0.0];
+        let mut first_device = [9.0f32; 4];
+        let mut second_device = [9.0f32; 4];
+        let buffer = |samples: &mut [f32; 4]| AudioBuffer { mNumberChannels: 2, mDataByteSize: 16, mData: samples.as_mut_ptr() as *mut std::ffi::c_void };
+        let input = TwoBufferList { count: 1, buffers: [buffer(&mut tap_audio), buffer(&mut [0.0; 4])] };
+        let mut output = TwoBufferList { count: 2, buffers: [buffer(&mut first_device), buffer(&mut second_device)] };
+
+        let gain_bits = AtomicU32::new(0.5f32.to_bits());
+        let smoothed = AtomicU32::new(0.5f32.to_bits());
+        let input_list = unsafe { &*(&input as *const TwoBufferList as *const AudioBufferList) };
+        let output_list = unsafe { &mut *(&mut output as *mut TwoBufferList as *mut AudioBufferList) };
+        process_audio(input_list, output_list, &gain_bits, &smoothed, 1.0, &mut flat_equalizer());
+
+        assert_eq!(first_device, [0.25, -0.25, 0.125, 0.0]);
+        assert_eq!(second_device, first_device);
+    }
+
+    #[test]
+    fn a_shorter_extra_device_gets_the_start_and_a_longer_one_is_padded_with_silence() {
+        let mut tap_audio = [0.5f32; 4];
+        let mut first_device = [0.0f32; 4];
+        let mut short_device = [9.0f32; 2];
+        let mut long_device = [9.0f32; 6];
+        let list = |samples: &mut [f32]| AudioBuffer { mNumberChannels: 2, mDataByteSize: (samples.len() * 4) as u32, mData: samples.as_mut_ptr() as *mut std::ffi::c_void };
+        #[repr(C)]
+        struct ThreeBufferList {
+            count: u32,
+            buffers: [AudioBuffer; 3],
+        }
+        let input = TwoBufferList { count: 1, buffers: [list(&mut tap_audio), list(&mut [0.0; 4])] };
+        let mut output = ThreeBufferList { count: 3, buffers: [list(&mut first_device), list(&mut short_device), list(&mut long_device)] };
+
+        let gain_bits = AtomicU32::new(1.0f32.to_bits());
+        let smoothed = AtomicU32::new(1.0f32.to_bits());
+        let input_list = unsafe { &*(&input as *const TwoBufferList as *const AudioBufferList) };
+        let output_list = unsafe { &mut *(&mut output as *mut ThreeBufferList as *mut AudioBufferList) };
+        process_audio(input_list, output_list, &gain_bits, &smoothed, 1.0, &mut flat_equalizer());
+
+        assert_eq!(short_device, [0.5, 0.5]);
+        assert_eq!(long_device, [0.5, 0.5, 0.5, 0.5, 0.0, 0.0]);
     }
 
     #[test]

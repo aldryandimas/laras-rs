@@ -11,7 +11,7 @@ use objc2_core_audio::AudioObjectID;
 use crate::audio::{default_output_device_uid, describe_processes, AudioProcess};
 use crate::devices;
 use crate::eq::BAND_COUNT;
-use crate::settings::{self, top_priority, AppSettings, Settings};
+use crate::settings::{self, target_outputs, top_priority, AppSettings, Settings};
 use crate::tap::{start_tap, Tap};
 
 /// How often running apps are scanned. A settings change is picked up sooner (every 100 ms).
@@ -74,11 +74,16 @@ pub fn has_visible_text(name: &str) -> bool {
 }
 
 /// Why an app must be left alone right now, or None when it is safe to tap.
-fn leave_untapped_reason(processes: &[&AudioProcess], allowed_output_ids: &[AudioObjectID]) -> Option<&'static str> {
+/// `follows_default` is false for an app the user sent to chosen devices: it is moved on purpose,
+/// so playing somewhere else than the default output is expected.
+fn leave_untapped_reason(processes: &[&AudioProcess], allowed_output_ids: &[AudioObjectID], follows_default: bool) -> Option<&'static str> {
     // An app that records while it plays is on a call. Re-rendering its sound through our aggregate delays it
     // past what macOS echo cancellation expects, and macOS then ducks the call very quiet (FineTune #501, #483).
     if processes.iter().any(|process| process.is_capturing) {
         return Some("on a call");
+    }
+    if !follows_default {
+        return None;
     }
     // The tap is clocked by the default output. If the app plays somewhere else (a hidden USB device behind a
     // Bluetooth output), the tap would hear nothing while muting the app (FineTune #491).
@@ -93,6 +98,8 @@ fn leave_untapped_reason(processes: &[&AudioProcess], allowed_output_ids: &[Audi
 struct RunningTap {
     tap: Tap,
     process_ids: Vec<AudioObjectID>,
+    /// The output devices (UIDs) the tap plays on. A tap is bound to them, so another list means a new tap.
+    device_uids: Vec<String>,
 }
 
 struct Engine {
@@ -160,15 +167,11 @@ impl Engine {
     }
 
     fn sync(&mut self, settings: &Settings) {
-        // Taps are bound to the output device they were created on. If it changed, start over.
-        let output_uid = default_output_device_uid().ok();
-        if output_uid != self.output_uid {
-            if !self.taps.is_empty() {
-                self.log("output device changed, rebuilding taps");
-            }
-            self.taps.clear();
-            self.output_uid = output_uid;
-        }
+        self.output_uid = default_output_device_uid().ok();
+        let Some(default_uid) = self.output_uid.clone() else {
+            return;
+        };
+        let present_uids: Vec<String> = devices::output_devices().unwrap_or_default().into_iter().map(|device| device.uid).collect();
 
         let processes = match describe_processes() {
             Ok(processes) => processes,
@@ -197,13 +200,16 @@ impl Engine {
         }
 
         for (key, app) in &apps {
-            let gain = app.gain() * output_gain;
-            let needs_tap = app.needs_tap() || output_gain != 1.0;
+            // The software output volume belongs to the default output, so an app sent elsewhere does not get it.
+            let app_output_gain = if app.follows_default_output() { output_gain } else { 1.0 };
+            let gain = app.gain() * app_output_gain;
+            let needs_tap = app.needs_tap() || app_output_gain != 1.0;
+            let device_uids = target_outputs(&app.output, &present_uids, &default_uid);
             let matching: Vec<&AudioProcess> = processes.iter().filter(|process| bundle_matches_app(key, &process.bundle_id)).collect();
             let mut process_ids: Vec<AudioObjectID> = matching.iter().map(|process| process.object_id).collect();
             process_ids.sort();
 
-            if let Some(reason) = leave_untapped_reason(&matching, &allowed_output_ids) {
+            if let Some(reason) = leave_untapped_reason(&matching, &allowed_output_ids, app.follows_default_output()) {
                 self.at_unity_since.remove(key);
                 if self.taps.remove(key).is_some() {
                     self.log(&format!("tap off  {key} ({reason}, left untouched)"));
@@ -217,6 +223,14 @@ impl Engine {
                     self.log(&format!("tap off  {key}"));
                 }
                 continue;
+            }
+
+            // A tap plays on the devices it was built for. If they changed (the default output moved, a device
+            // was plugged in or the user picked others), start over now instead of playing on the old ones.
+            if self.taps.get(key).is_some_and(|running| running.device_uids != device_uids) {
+                self.taps.remove(key);
+                self.at_unity_since.remove(key);
+                self.log(&format!("tap off  {key} (output devices changed)"));
             }
 
             if !needs_tap {
@@ -238,14 +252,11 @@ impl Engine {
             if self.retry_after.get(key).is_some_and(|when| Instant::now() < *when) {
                 continue;
             }
-            let Some(output_uid) = self.output_uid.clone() else {
-                continue;
-            };
-            match start_tap(&process_ids, &output_uid, gain, &app.eq_gains) {
+            match start_tap(&process_ids, &device_uids, gain, &app.eq_gains) {
                 Ok(tap) => {
-                    self.log(&format!("tap on   {key} ({} processes), gain {:.2}", process_ids.len(), gain));
+                    self.log(&format!("tap on   {key} ({} processes, {} devices), gain {:.2}", process_ids.len(), device_uids.len(), gain));
                     self.retry_after.remove(key);
-                    self.taps.insert(key.clone(), RunningTap { tap, process_ids });
+                    self.taps.insert(key.clone(), RunningTap { tap, process_ids, device_uids });
                 }
                 Err(message) => {
                     self.log(&format!("tap FAILED {key}: {message}"));
@@ -329,25 +340,33 @@ mod tests {
     #[test]
     fn an_app_that_records_is_on_a_call_and_stays_untapped() {
         let on_call = process(true, vec![10]);
-        assert_eq!(leave_untapped_reason(&[&on_call], &[10]), Some("on a call"));
+        assert_eq!(leave_untapped_reason(&[&on_call], &[10], true), Some("on a call"));
         let only_playing = process(false, vec![10]);
-        assert_eq!(leave_untapped_reason(&[&only_playing], &[10]), None);
+        assert_eq!(leave_untapped_reason(&[&only_playing], &[10], true), None);
     }
 
     #[test]
     fn an_app_playing_to_another_device_stays_untapped() {
         let hidden_usb = process(false, vec![99]);
-        assert!(leave_untapped_reason(&[&hidden_usb], &[10]).is_some());
+        assert!(leave_untapped_reason(&[&hidden_usb], &[10], true).is_some());
         // one helper on the default output is enough: the tap hears that one
         let helper_on_default = process(false, vec![10]);
-        assert_eq!(leave_untapped_reason(&[&hidden_usb, &helper_on_default], &[10]), None);
+        assert_eq!(leave_untapped_reason(&[&hidden_usb, &helper_on_default], &[10], true), None);
+    }
+
+    #[test]
+    fn an_app_sent_to_chosen_devices_may_play_anywhere_but_is_still_left_alone_on_a_call() {
+        let elsewhere = process(false, vec![99]);
+        assert_eq!(leave_untapped_reason(&[&elsewhere], &[10], false), None);
+        let on_call = process(true, vec![99]);
+        assert_eq!(leave_untapped_reason(&[&on_call], &[10], false), Some("on a call"));
     }
 
     #[test]
     fn an_app_with_unknown_devices_is_tapped_as_before() {
         let not_playing_yet = process(false, vec![]);
-        assert_eq!(leave_untapped_reason(&[&not_playing_yet], &[10]), None);
-        assert_eq!(leave_untapped_reason(&[], &[10]), None);
+        assert_eq!(leave_untapped_reason(&[&not_playing_yet], &[10], true), None);
+        assert_eq!(leave_untapped_reason(&[], &[10], true), None);
     }
 
     #[test]
