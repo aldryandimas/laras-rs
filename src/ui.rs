@@ -2,13 +2,14 @@
 // App volume, mute and boost only edit settings.json (the engine thread does the audio),
 // exactly like the command line. Output device and mic go straight to Core Audio.
 
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 
 use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
+use objc2::runtime::{AnyObject, Sel};
 use objc2::{define_class, msg_send, sel, AllocAnyThread, DefinedClass, MainThreadOnly};
 use objc2_app_kit::*;
 use objc2_core_audio::AudioObjectID;
@@ -18,14 +19,21 @@ use crate::audio::{default_output_device_uid, describe_processes};
 use crate::devices::{self, Device, DeviceKind};
 use crate::eq::{preset_by_index, preset_name_for, BAND_COUNT, BAND_LABELS, PRESET_GROUPS};
 use crate::engine::{self, bundle_matches_app, has_visible_text, is_system_service};
-use crate::settings::{self, AppSettings, Settings};
+use crate::login_item;
+use crate::media_keys::MediaKeys;
+use crate::settings::{self, complete_priority, move_among_present, AppSettings, Settings};
 use crate::widgets::*;
 
 pub static QUIT: AtomicBool = AtomicBool::new(false);
 
 const POPOVER_WIDTH: f64 = 420.0;
+const SETTINGS_WIDTH: f64 = 440.0;
 const PADDING: f64 = 16.0;
 const CARD_PADDING: f64 = 12.0;
+/// How often the open popover looks at the output volume. Devices and apps are checked every
+/// STRUCTURE_CHECK_EVERY ticks, because that check is heavier.
+const WATCH_EVERY: f64 = 0.1;
+const STRUCTURE_CHECK_EVERY: u32 = 10;
 const SNAP_FROM: f64 = 97.0; // the mockup: a slider at 97% or more means 100%
 
 struct ControllerIvars {
@@ -41,6 +49,18 @@ struct ControllerIvars {
     eq_sliders: RefCell<Vec<Retained<BandSlider>>>,
     eq_preset_button: RefCell<Option<Retained<FlatButton>>>,
     engine_thread: RefCell<Option<JoinHandle<()>>>,
+    settings_window: RefCell<Option<Retained<NSWindow>>>,
+    /// The EQ button of each app card, to light it when the EQ stops being flat.
+    eq_buttons: RefCell<HashMap<String, Retained<FlatButton>>>,
+    /// What the open popover shows (devices and apps), to see when it is out of date.
+    shown_signature: RefCell<String>,
+    /// True while the popover is being watched for changes.
+    watching: Cell<bool>,
+    watch_ticks: Cell<u32>,
+    /// The slider and percentage of the output volume, kept in step with the real volume while the popover is open.
+    output_volume_ui: RefCell<Option<(Retained<FlatSlider>, Retained<NSTextField>)>>,
+    /// Present while the volume keys are taken over (Settings: "Volume keys").
+    media_keys: RefCell<Option<MediaKeys>>,
 }
 
 define_class!(
@@ -88,6 +108,21 @@ define_class!(
             }
         }
 
+        #[unsafe(method(showSettings))]
+        fn show_settings_method(&self) {
+            self.show_settings();
+        }
+
+        #[unsafe(method(refreshSettings))]
+        fn refresh_settings(&self) {
+            self.show_settings_content();
+        }
+
+        #[unsafe(method(watchPopover))]
+        fn watch_popover(&self) {
+            self.watch_popover_once();
+        }
+
         #[unsafe(method(refresh))]
         fn refresh(&self) {
             if self.ivars().popover.get().is_some_and(|popover| popover.isShown()) {
@@ -128,54 +163,52 @@ fn section_label(mtm: MainThreadMarker, text: &str) -> Retained<NSTextField> {
     label(mtm, text, 11.0, true, MUTED_TEXT)
 }
 
-/// Loads settings, changes one app, saves. The engine notices the file change.
+/// Loads settings, applies one change, saves. The engine notices the file change.
+fn edit_settings(path: &Path, change: impl FnOnce(&mut Settings)) {
+    let mut settings = match settings::load(path) {
+        Ok(settings) => settings,
+        Err(message) => {
+            eprintln!("not saving: {message}");
+            return;
+        }
+    };
+    change(&mut settings);
+    if let Err(message) = settings::save(path, &settings) {
+        eprintln!("could not save settings: {message}");
+    }
+}
+
 fn edit_app(path: &Path, key: &str, change: impl FnOnce(&mut AppSettings)) {
-    let mut settings = match settings::load(path) {
-        Ok(settings) => settings,
-        Err(message) => {
-            eprintln!("not saving: {message}");
-            return;
-        }
-    };
-    change(settings.apps.entry(key.to_string()).or_default());
-    if let Err(message) = settings::save(path, &settings) {
-        eprintln!("could not save settings: {message}");
-    }
+    edit_settings(path, |settings| change(settings.apps.entry(key.to_string()).or_default()));
 }
 
-/// Loads settings, puts a device at the top of its priority list, saves.
+/// Puts a device at the top of its priority list.
 fn remember_choice(path: &Path, device: &Device, is_output: bool) {
-    let mut settings = match settings::load(path) {
-        Ok(settings) => settings,
-        Err(message) => {
-            eprintln!("not saving: {message}");
-            return;
-        }
-    };
-    let priority = if is_output { &mut settings.output_priority } else { &mut settings.input_priority };
-    settings::move_to_front(priority, &device.uid);
-    if let Err(message) = settings::save(path, &settings) {
-        eprintln!("could not save settings: {message}");
-    }
+    edit_settings(path, |settings| {
+        let priority = if is_output { &mut settings.output_priority } else { &mut settings.input_priority };
+        settings::move_to_front(priority, &device.uid);
+    });
 }
 
-/// Loads settings, changes the software volume of one output, saves. Same flow as `edit_app`.
+/// Sets the software volume of one output (slider position, 0.0 to 1.0).
 fn edit_software_output_volume(path: &Path, device_uid: &str, slider: f32) {
-    let mut settings = match settings::load(path) {
-        Ok(settings) => settings,
-        Err(message) => {
-            eprintln!("not saving: {message}");
-            return;
-        }
-    };
-    settings.software_output_volume.insert(device_uid.to_string(), slider);
-    if let Err(message) = settings::save(path, &settings) {
-        eprintln!("could not save settings: {message}");
-    }
+    edit_settings(path, |settings| {
+        settings.software_output_volume.insert(device_uid.to_string(), slider);
+    });
+}
+
+/// Moves a device one place up or down among the devices that are plugged in.
+fn move_priority(path: &Path, present: &[String], uid: &str, is_output: bool, up: bool) {
+    edit_settings(path, |settings| {
+        let saved = if is_output { &mut settings.output_priority } else { &mut settings.input_priority };
+        let mut priority = complete_priority(saved, present);
+        move_among_present(&mut priority, present, uid, up);
+        *saved = priority;
+    });
 }
 
 /// Slider plus percentage, for any volume. `set_volume` gets 0.0 to 1.0 and the 97% snap is already applied.
-fn volume_row(mtm: MainThreadMarker, volume: f32, width: f64, set_volume: impl Fn(f32) + 'static) -> Retained<NSStackView> {
+fn volume_row(mtm: MainThreadMarker, volume: f32, width: f64, set_volume: impl Fn(f32) + 'static) -> (Retained<NSStackView>, Retained<FlatSlider>, Retained<NSTextField>) {
     let row = horizontal_stack(mtm, 8.0);
     let percent = label(mtm, &percent_text(volume as f64 * 100.0), 12.0, false, MUTED_TEXT);
     fix_width(&percent, 40.0);
@@ -191,7 +224,7 @@ fn volume_row(mtm: MainThreadMarker, volume: f32, width: f64, set_volume: impl F
     row.addArrangedSubview(&percent);
     slider.heightAnchor().constraintEqualToConstant(24.0).setActive(true);
     fix_width(&row, width);
-    row
+    (row, slider, percent)
 }
 
 /// One device inside a Multi-Output: its name and its own volume, if it has one.
@@ -205,7 +238,7 @@ fn sub_device_row(mtm: MainThreadMarker, device: &Device, width: f64) -> Retaine
     row.addArrangedSubview(&name);
     match devices::volume(id) {
         Some(volume) => {
-            let slider_row = volume_row(mtm, volume, width - NAME_WIDTH - 8.0, move |volume| {
+            let (slider_row, _, _) = volume_row(mtm, volume, width - NAME_WIDTH - 8.0, move |volume| {
                 let _ = devices::set_volume(id, volume);
             });
             row.addArrangedSubview(&slider_row);
@@ -236,6 +269,35 @@ fn device_symbol(kind: DeviceKind) -> &'static str {
     }
 }
 
+fn on_off_text(on: bool) -> &'static str {
+    if on {
+        "On"
+    } else {
+        "Off"
+    }
+}
+
+fn open_accessibility_settings() {
+    let _ = std::process::Command::new("open").arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility").spawn();
+}
+
+/// A title with a line of explanation on the left and an On/Off button on the right.
+/// `toggle` flips the setting and returns what it is now.
+fn toggle_row(mtm: MainThreadMarker, title: &str, detail: &str, is_on: bool, width: f64, toggle: impl Fn() -> bool + 'static) -> Retained<NSStackView> {
+    let words = vertical_stack(mtm, 1.0);
+    words.addArrangedSubview(&label(mtm, title, 13.0, true, WHITE));
+    words.addArrangedSubview(&label(mtm, detail, 12.0, false, MUTED_TEXT));
+    let button = FlatButton::new(mtm, on_off_text(is_on), is_on, move || {
+        let now_on = toggle();
+        (now_on, on_off_text(now_on).to_string())
+    });
+    let row = horizontal_stack(mtm, 8.0);
+    row.addView_inGravity(&words, NSStackViewGravity::Leading);
+    row.addView_inGravity(&button, NSStackViewGravity::Trailing);
+    fix_width(&row, width);
+    row
+}
+
 fn percent_text(value: f64) -> String {
     format!("{value:.0}%")
 }
@@ -254,8 +316,19 @@ impl Controller {
             eq_sliders: RefCell::new(Vec::new()),
             eq_preset_button: RefCell::new(None),
             engine_thread: RefCell::new(None),
+            settings_window: RefCell::new(None),
+            eq_buttons: RefCell::new(HashMap::new()),
+            shown_signature: RefCell::new(String::new()),
+            watching: Cell::new(false),
+            watch_ticks: Cell::new(0),
+            output_volume_ui: RefCell::new(None),
+            media_keys: RefCell::new(None),
         });
         unsafe { msg_send![super(this), init] }
+    }
+
+    fn retained(&self) -> Retained<Controller> {
+        unsafe { Retained::retain(self as *const Controller as *mut Controller) }.unwrap()
     }
 
     fn start_engine(&self) {
@@ -304,6 +377,65 @@ impl Controller {
             popover.showRelativeToRect_ofView_preferredEdge(button.bounds(), &button, NSRectEdge::MinY);
         }
         NSApplication::sharedApplication(mtm).activate();
+        if !self.ivars().watching.replace(true) {
+            self.run_after(sel!(watchPopover), WATCH_EVERY);
+        }
+    }
+
+    /// While the popover is open: keeps the output volume slider in step with the real volume (the volume keys
+    /// change it), and rebuilds the popover when a device or an app came or went, so it does not need reopening.
+    /// Not while a mouse button is down (a drag would break). The rebuild also waits while the EQ panel is open (it would close).
+    fn watch_popover_once(&self) {
+        let is_shown = self.ivars().popover.get().is_some_and(|popover| popover.isShown());
+        if !is_shown {
+            self.ivars().watching.set(false);
+            return;
+        }
+        if NSEvent::pressedMouseButtons() == 0 {
+            self.sync_output_volume();
+            let ticks = self.ivars().watch_ticks.get().wrapping_add(1);
+            self.ivars().watch_ticks.set(ticks);
+            let eq_is_open = self.ivars().eq_popover.borrow().is_some();
+            if ticks % STRUCTURE_CHECK_EVERY == 0 && !eq_is_open && self.content_signature() != *self.ivars().shown_signature.borrow() {
+                self.show_content();
+            }
+        }
+        self.run_after(sel!(watchPopover), WATCH_EVERY);
+    }
+
+    /// The volume of the default output: its own, or the software slider when it has none.
+    fn current_output_volume(&self) -> f32 {
+        if let Some(volume) = devices::default_output().ok().and_then(devices::volume) {
+            return volume;
+        }
+        let device_uid = default_output_device_uid().unwrap_or_default();
+        let settings = settings::load(&self.ivars().settings_path).unwrap_or_default();
+        settings.software_output_volume.get(&device_uid).copied().unwrap_or(1.0)
+    }
+
+    fn sync_output_volume(&self) {
+        let ui = self.ivars().output_volume_ui.borrow();
+        let Some((slider, percent)) = ui.as_ref() else { return };
+        let volume_now = self.current_output_volume() as f64 * 100.0;
+        if (slider.value() - volume_now).abs() < 0.5 {
+            return;
+        }
+        slider.set_value(volume_now);
+        percent.setStringValue(&NSString::from_str(&percent_text(volume_now)));
+    }
+
+    /// Everything on the popover that comes and goes by itself: devices, and the apps that are listed.
+    fn content_signature(&self) -> String {
+        let settings = settings::load(&self.ivars().settings_path).unwrap_or_default();
+        let uids = |devices: Vec<Device>| devices.into_iter().map(|device| device.uid).collect::<Vec<String>>();
+        format!(
+            "{:?} {:?} {:?} {:?} {:?}",
+            devices::default_output().ok(),
+            devices::default_input().ok(),
+            uids(devices::output_devices().unwrap_or_default()),
+            uids(devices::input_devices().unwrap_or_default()),
+            self.apps_to_show(&settings)
+        )
     }
 
     /// Builds the popover content fresh from the current devices, apps and settings.
@@ -311,6 +443,7 @@ impl Controller {
         let Some(popover) = self.ivars().popover.get() else { return };
         self.close_eq(); // its anchor view is about to be replaced
         let mtm = self.mtm();
+        *self.ivars().shown_signature.borrow_mut() = self.content_signature();
         let content = self.build_content(mtm);
         let view_controller = NSViewController::new(mtm);
         view_controller.setView(&content);
@@ -320,8 +453,16 @@ impl Controller {
 
     /// Rebuild after the current click has finished (a view must not replace itself mid-click).
     fn refresh_later(&self) {
+        self.run_later(sel!(refresh));
+    }
+
+    fn run_later(&self, selector: Sel) {
+        self.run_after(selector, 0.0);
+    }
+
+    fn run_after(&self, selector: Sel, seconds: f64) {
         let nothing: Option<&AnyObject> = None;
-        let _: () = unsafe { msg_send![self, performSelector: sel!(refresh), withObject: nothing, afterDelay: 0.0f64] };
+        let _: () = unsafe { msg_send![self, performSelector: selector, withObject: nothing, afterDelay: seconds] };
     }
 
     fn quit(&self) {
@@ -333,11 +474,160 @@ impl Controller {
         NSApplication::sharedApplication(self.mtm()).terminate(None);
     }
 
+    // ----- settings window -----
+
+    /// Starts or stops taking over F11/F12. Returns whether they are taken over now.
+    fn set_media_keys(&self, wanted: bool) -> bool {
+        if !wanted {
+            *self.ivars().media_keys.borrow_mut() = None;
+            return false;
+        }
+        if self.ivars().media_keys.borrow().is_some() {
+            return true;
+        }
+        match MediaKeys::start(self.ivars().settings_path.clone()) {
+            Ok(keys) => {
+                *self.ivars().media_keys.borrow_mut() = Some(keys);
+                true
+            }
+            Err(message) => {
+                eprintln!("volume keys: {message}");
+                false
+            }
+        }
+    }
+
+    /// Opens the Settings window, or brings it to the front, with fresh content.
+    fn show_settings(&self) {
+        let mtm = self.mtm();
+        if let Some(popover) = self.ivars().popover.get() {
+            popover.close();
+        }
+        if self.ivars().settings_window.borrow().is_none() {
+            let style = NSWindowStyleMask::Titled | NSWindowStyleMask::Closable;
+            let rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(SETTINGS_WIDTH, 400.0));
+            let window = unsafe { NSWindow::initWithContentRect_styleMask_backing_defer(NSWindow::alloc(mtm), rect, style, NSBackingStoreType::Buffered, false) };
+            unsafe { window.setReleasedWhenClosed(false) }; // closing hides it, and we reopen the same one
+            window.setTitle(&NSString::from_str("Laras Settings"));
+            if let Some(dark) = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }) {
+                window.setAppearance(Some(&dark));
+            }
+            window.setBackgroundColor(Some(&gray(BLACK)));
+            window.center();
+            *self.ivars().settings_window.borrow_mut() = Some(window);
+        }
+        self.show_settings_content();
+        if let Some(window) = self.ivars().settings_window.borrow().as_ref() {
+            window.makeKeyAndOrderFront(None);
+        }
+        NSApplication::sharedApplication(mtm).activate();
+    }
+
+    fn show_settings_content(&self) {
+        let Some(window) = self.ivars().settings_window.borrow().clone() else { return };
+        let content = self.build_settings_content(self.mtm());
+        window.setContentView(Some(&content));
+        window.setContentSize(content.fittingSize());
+    }
+
+    fn build_settings_content(&self, mtm: MainThreadMarker) -> Retained<NSBox> {
+        let path = self.ivars().settings_path.clone();
+        let controller: Retained<Controller> = unsafe { Retained::retain(self as *const Controller as *mut Controller) }.unwrap();
+        let settings = settings::load(&path).unwrap_or_default();
+        let inner_width = SETTINGS_WIDTH - 2.0 * PADDING;
+        let row_width = inner_width - 2.0 * CARD_PADDING;
+
+        let column = vertical_stack(mtm, 8.0);
+        let add = |view: &NSView| {
+            column.addArrangedSubview(view);
+        };
+        add(&label(mtm, "Settings", 18.0, true, WHITE));
+
+        add(&section_label(mtm, "GENERAL"));
+        let general = vertical_stack(mtm, 10.0);
+        let launch_row = toggle_row(mtm, "Launch at login", "Start Laras when you log in", login_item::is_enabled(), row_width, || {
+            let wanted = !login_item::is_enabled();
+            if let Err(message) = login_item::set_enabled(wanted) {
+                eprintln!("launch at login: {message}");
+            }
+            login_item::is_enabled()
+        });
+        general.addArrangedSubview(&launch_row);
+        let keys_row = toggle_row(mtm, "Volume keys (F11/F12)", "For outputs with no volume control, like a TV", settings.media_keys, row_width, move || {
+            let wanted = controller.ivars().media_keys.borrow().is_none();
+            let now_on = controller.set_media_keys(wanted);
+            if wanted && !now_on {
+                open_accessibility_settings(); // macOS only lets the tap run after the permission is given
+            }
+            edit_settings(&path, |settings| settings.media_keys = now_on);
+            now_on
+        });
+        general.addArrangedSubview(&keys_row);
+        let general_card = card(mtm, &general);
+        fix_width(&general_card, inner_width);
+        add(&general_card);
+
+        add(&section_label(mtm, "OUTPUT PRIORITY"));
+        let output_card = self.build_priority_card(mtm, &devices::output_devices().unwrap_or_default(), true, row_width);
+        fix_width(&output_card, inner_width);
+        add(&output_card);
+
+        add(&section_label(mtm, "MIC PRIORITY"));
+        let mic_card = self.build_priority_card(mtm, &devices::input_devices().unwrap_or_default(), false, row_width);
+        fix_width(&mic_card, inner_width);
+        add(&mic_card);
+
+        add(&label(mtm, "When a device is plugged in or removed, Laras switches to the top one that is present.", 11.0, false, MUTED_TEXT));
+
+        let root = NSBox::new(mtm);
+        root.setBoxType(NSBoxType::Custom);
+        root.setTitlePosition(NSTitlePosition::NoTitle);
+        root.setFillColor(&gray(BLACK));
+        root.setBorderWidth(0.0);
+        root.setContentViewMargins(NSSize::new(PADDING, PADDING));
+        root.setContentView(Some(&column));
+        fix_width(&root, SETTINGS_WIDTH);
+        root
+    }
+
+    /// The plugged-in devices in priority order, each with up and down buttons.
+    fn build_priority_card(&self, mtm: MainThreadMarker, present_devices: &[Device], is_output: bool, width: f64) -> Retained<NSBox> {
+        let path = self.ivars().settings_path.clone();
+        let settings = settings::load(&path).unwrap_or_default();
+        let saved = if is_output { &settings.output_priority } else { &settings.input_priority };
+        let present: Vec<String> = present_devices.iter().map(|device| device.uid.clone()).collect();
+
+        let stack = vertical_stack(mtm, 6.0);
+        let mut rank = 0;
+        for uid in complete_priority(saved, &present) {
+            let Some(device) = present_devices.iter().find(|device| device.uid == uid) else { continue };
+            rank += 1;
+            let row = horizontal_stack(mtm, 6.0);
+            row.addView_inGravity(&label(mtm, &format!("{rank}  {}", device.name), 13.0, false, WHITE), NSStackViewGravity::Leading);
+            for (symbol, up) in [("▲", true), ("▼", false)] {
+                let (path, present, uid, controller) = (path.clone(), present.clone(), uid.clone(), self.retained());
+                let button = FlatButton::new(mtm, symbol, false, move || {
+                    move_priority(&path, &present, &uid, is_output, up);
+                    controller.run_later(sel!(refreshSettings));
+                    (false, symbol.to_string())
+                });
+                row.addView_inGravity(&button, NSStackViewGravity::Trailing);
+            }
+            fix_width(&row, width);
+            stack.addArrangedSubview(&row);
+        }
+        if rank == 0 {
+            stack.addArrangedSubview(&label(mtm, "No devices found", 13.0, false, MUTED_TEXT));
+        }
+        card(mtm, &stack)
+    }
+
     // ----- content -----
 
     fn build_content(&self, mtm: MainThreadMarker) -> Retained<NSBox> {
         let settings = settings::load(&self.ivars().settings_path).unwrap_or_default();
         let inner_width = POPOVER_WIDTH - 2.0 * PADDING;
+        self.ivars().eq_buttons.borrow_mut().clear();
 
         let column = vertical_stack(mtm, 8.0);
         let add = |view: &NSView| {
@@ -412,9 +702,10 @@ impl Controller {
         // Volume of the selected output.
         match devices::volume(default_id) {
             Some(volume) => {
-                let row = volume_row(mtm, volume, width, move |volume| {
+                let (row, slider, percent) = volume_row(mtm, volume, width, move |volume| {
                     let _ = devices::set_volume(default_id, volume);
                 });
+                *self.ivars().output_volume_ui.borrow_mut() = Some((slider, percent));
                 stack.addArrangedSubview(&row);
             }
             None => {
@@ -423,7 +714,8 @@ impl Controller {
                 let settings = settings::load(&self.ivars().settings_path).unwrap_or_default();
                 let volume = settings.software_output_volume.get(&device_uid).copied().unwrap_or(1.0);
                 let path = self.ivars().settings_path.clone();
-                let row = volume_row(mtm, volume, width, move |volume| edit_software_output_volume(&path, &device_uid, volume));
+                let (row, slider, percent) = volume_row(mtm, volume, width, move |volume| edit_software_output_volume(&path, &device_uid, volume));
+                *self.ivars().output_volume_ui.borrow_mut() = Some((slider, percent));
                 stack.addArrangedSubview(&row);
             }
         }
@@ -575,9 +867,12 @@ impl Controller {
             let (key, name) = (key.to_string(), name.to_string());
             FlatButton::new(mtm, "EQ", !crate::eq::is_flat(&app.eq_gains), move || {
                 controller.show_eq(&key, &name);
-                (false, "EQ".to_string()) // the lit state is drawn from the settings next time the popover opens
+                // The panel is open now, so eq_key is this app. Lit while the EQ is not flat.
+                (!crate::eq::is_flat(&controller.current_eq_gains()), "EQ".to_string())
             })
         };
+
+        self.ivars().eq_buttons.borrow_mut().insert(key.to_string(), eq_button.clone());
 
         let who = vertical_stack(mtm, 1.0);
         who.addArrangedSubview(&label(mtm, name, 14.0, true, WHITE));
@@ -655,6 +950,10 @@ impl Controller {
     fn refresh_preset_label(&self) {
         if let Some(button) = self.ivars().eq_preset_button.borrow().as_ref() {
             button.set_title(&preset_button_title(&self.current_eq_gains()));
+        }
+        let key = self.ivars().eq_key.borrow().clone();
+        if let Some(app_button) = self.ivars().eq_buttons.borrow().get(&key) {
+            app_button.set_on(!crate::eq::is_flat(&self.current_eq_gains()));
         }
     }
 
@@ -770,12 +1069,20 @@ impl Controller {
                 (false, "Reset all".to_string())
             })
         };
+        let settings_button = {
+            let controller = controller.clone();
+            FlatButton::new(mtm, "Settings", false, move || {
+                controller.run_later(sel!(showSettings)); // after this click: it closes the popover the click is in
+                (false, "Settings".to_string())
+            })
+        };
         let quit = FlatButton::new(mtm, "Quit", false, move || {
             controller.quit();
             (false, "Quit".to_string())
         });
         let footer = horizontal_stack(mtm, 8.0);
         footer.addView_inGravity(&reset, NSStackViewGravity::Leading);
+        footer.addView_inGravity(&settings_button, NSStackViewGravity::Leading);
         footer.addView_inGravity(&quit, NSStackViewGravity::Trailing);
         footer
     }
@@ -820,6 +1127,12 @@ pub fn run_app(settings_path: PathBuf) -> Result<(), String> {
     let controller = Controller::new(mtm, settings_path);
     controller.install_status_item(mtm);
     controller.start_engine();
+    if settings::load(&controller.ivars().settings_path).unwrap_or_default().media_keys && !controller.set_media_keys(true) {
+        eprintln!("volume keys are on in settings but could not start (Accessibility permission?)");
+    }
+    if std::env::var("LARAS_SHOW_HUD").is_ok() {
+        crate::hud::show("HDMI TV", 0.5);
+    }
     // Debug aid: open the popover right away, so it can be screenshotted without clicking.
     if std::env::var("LARAS_SHOW_POPOVER").is_ok() {
         if let Some(popover) = controller.ivars().popover.get() {
@@ -827,6 +1140,10 @@ pub fn run_app(settings_path: PathBuf) -> Result<(), String> {
         }
         let nothing: Option<&AnyObject> = None;
         let _: () = unsafe { msg_send![&*controller, performSelector: sel!(togglePopover:), withObject: nothing, afterDelay: 0.8f64] };
+        // Debug aid: LARAS_SHOW_SETTINGS opens the Settings window too.
+        if std::env::var("LARAS_SHOW_SETTINGS").is_ok() {
+            let _: () = unsafe { msg_send![&*controller, performSelector: sel!(showSettings), withObject: nothing, afterDelay: 1.2f64] };
+        }
         // Debug aid: LARAS_SHOW_EQ=<bundle id> (with LARAS_SHOW_POPOVER) also opens that app's EQ panel.
         if std::env::var("LARAS_SHOW_EQ").is_ok() {
             let _: () = unsafe { msg_send![&*controller, performSelector: sel!(showEqDebug), withObject: nothing, afterDelay: 1.6f64] };
