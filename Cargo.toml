@@ -2,7 +2,7 @@
 name = "laras-rs"
 version = "0.1.0"
 edition = "2021"
-description = "Laras: per-app volume mixer for macOS (Rust port of FineTune). Phase 1: one tap, one app."
+description = "Laras: per-app volume mixer for macOS (Rust port of FineTune)."
 license = "GPL-3.0-or-later"
 
 [dependencies]

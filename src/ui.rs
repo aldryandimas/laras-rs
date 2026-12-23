@@ -192,9 +192,7 @@ fn remember_choice(path: &Path, device: &Device, is_output: bool) {
 
 /// Sets the software volume of one output (slider position, 0.0 to 1.0).
 fn edit_software_output_volume(path: &Path, device_uid: &str, slider: f32) {
-    edit_settings(path, |settings| {
-        settings.software_output_volume.insert(device_uid.to_string(), slider);
-    });
+    edit_settings(path, |settings| settings.set_software_output_slider(device_uid, slider));
 }
 
 /// Moves a device one place up or down among the devices that are plugged in.
@@ -410,7 +408,7 @@ impl Controller {
         }
         let device_uid = default_output_device_uid().unwrap_or_default();
         let settings = settings::load(&self.ivars().settings_path).unwrap_or_default();
-        settings.software_output_volume.get(&device_uid).copied().unwrap_or(1.0)
+        settings.software_output_slider(&device_uid)
     }
 
     fn sync_output_volume(&self) {
@@ -712,7 +710,7 @@ impl Controller {
                 // No hardware control (HDMI TV, Multi-Output): the engine lowers every app's gain instead.
                 let device_uid = default_output_device_uid().unwrap_or_default();
                 let settings = settings::load(&self.ivars().settings_path).unwrap_or_default();
-                let volume = settings.software_output_volume.get(&device_uid).copied().unwrap_or(1.0);
+                let volume = settings.software_output_slider(&device_uid);
                 let path = self.ivars().settings_path.clone();
                 let (row, slider, percent) = volume_row(mtm, volume, width, move |volume| edit_software_output_volume(&path, &device_uid, volume));
                 *self.ivars().output_volume_ui.borrow_mut() = Some((slider, percent));
@@ -1131,7 +1129,7 @@ pub fn run_app(settings_path: PathBuf) -> Result<(), String> {
         eprintln!("volume keys are on in settings but could not start (Accessibility permission?)");
     }
     if std::env::var("LARAS_SHOW_HUD").is_ok() {
-        crate::hud::show("HDMI TV", 0.5);
+        crate::hud::show("HDMI TV", 0.5, std::env::var("LARAS_SHOW_HUD").is_ok_and(|value| value == "muted"));
     }
     // Debug aid: open the popover right away, so it can be screenshotted without clicking.
     if std::env::var("LARAS_SHOW_POPOVER").is_ok() {
