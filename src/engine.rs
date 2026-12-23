@@ -16,6 +16,9 @@ use crate::tap::{start_tap, Tap};
 const CHECK_EVERY: Duration = Duration::from_millis(500);
 const SETTINGS_CHECK_EVERY: Duration = Duration::from_millis(100);
 const RETRY_FAILED_TAP_AFTER: Duration = Duration::from_secs(5);
+/// A tap at 100% stays alive this long before it is released. Building or destroying a tap
+/// mutes the app for a moment (an audible click), so dragging back and forth over 97% must not do it each time.
+const KEEP_TAP_AT_UNITY_FOR: Duration = Duration::from_secs(3);
 
 /// "com.ardia.browser" matches itself and its helpers ("com.ardia.browser.helper"),
 /// but not "com.ardia.browser2".
@@ -35,12 +38,27 @@ struct Engine {
     taps: HashMap<String, RunningTap>,
     output_uid: Option<String>,
     retry_after: HashMap<String, Instant>,
+    at_unity_since: HashMap<String, Instant>,
     started_at: Instant,
 }
 
 impl Engine {
     fn log(&self, message: &str) {
         println!("[{:>6}s] {message}", self.started_at.elapsed().as_secs());
+    }
+
+    /// The app is back at 100%: pass its sound through untouched, and only drop the tap if it stays that way.
+    fn release_tap_after_grace(&mut self, key: &str, gain: f32) {
+        let Some(running) = self.taps.get(key) else {
+            return;
+        };
+        running.tap.set_gain(gain);
+        let since = *self.at_unity_since.entry(key.to_string()).or_insert_with(Instant::now);
+        if since.elapsed() >= KEEP_TAP_AT_UNITY_FOR {
+            self.taps.remove(key);
+            self.at_unity_since.remove(key);
+            self.log(&format!("tap off  {key}"));
+        }
     }
 
     fn sync(&mut self, settings: &Settings) {
@@ -77,12 +95,19 @@ impl Engine {
                 .collect();
             process_ids.sort();
 
-            if !app.needs_tap() || process_ids.is_empty() {
+            if process_ids.is_empty() {
+                self.at_unity_since.remove(key);
                 if self.taps.remove(key).is_some() {
                     self.log(&format!("tap off  {key}"));
                 }
                 continue;
             }
+
+            if !app.needs_tap() {
+                self.release_tap_after_grace(key, app.gain());
+                continue;
+            }
+            self.at_unity_since.remove(key);
 
             if let Some(running) = self.taps.get(key) {
                 // Helpers that quit are harmless. Only a new process needs a new tap.
@@ -112,7 +137,7 @@ impl Engine {
 }
 
 pub fn run(settings_path: &Path, quit: &AtomicBool) -> Result<(), String> {
-    let mut engine = Engine { taps: HashMap::new(), output_uid: None, retry_after: HashMap::new(), started_at: Instant::now() };
+    let mut engine = Engine { taps: HashMap::new(), output_uid: None, retry_after: HashMap::new(), at_unity_since: HashMap::new(), started_at: Instant::now() };
     let mut settings = settings::load(settings_path)?;
     let mut settings_modified: Option<SystemTime> = None;
     engine.log(&format!("running, settings: {}", settings_path.display()));
