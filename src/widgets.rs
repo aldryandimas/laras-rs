@@ -22,7 +22,7 @@ pub const BLACK: u8 = 0x00;
 pub const LINE: u8 = 0x26;
 pub const BUTTON_LINE: u8 = 0x40;
 pub const DIM: u8 = 0x55;
-pub const MUTED_TEXT: u8 = 0xA1;
+pub const MUTED_TEXT: u8 = 0xC4; // lighter than the mockup's #A1A1A1, which is too faint on glass
 pub const WHITE: u8 = 0xFF;
 
 fn text_attributes(color: &NSColor, font: &NSFont) -> Retained<NSDictionary<NSString, AnyObject>> {
@@ -97,6 +97,12 @@ define_class!(
 );
 
 impl FlatButton {
+    pub fn set_title(&self, title: &str) {
+        *self.ivars().title.borrow_mut() = title.to_string();
+        self.invalidateIntrinsicContentSize();
+        self.setNeedsDisplay(true);
+    }
+
     pub fn new(mtm: MainThreadMarker, title: &str, on: bool, handler: impl Fn() -> (bool, String) + 'static) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(FlatButtonIvars {
             title: RefCell::new(title.to_string()),
@@ -190,6 +196,100 @@ impl FlatSlider {
         let travel = (self.bounds().size.width - KNOB).max(1.0);
         let raw = ((point.x - KNOB / 2.0) / travel * 100.0).clamp(0.0, 100.0).round();
         let shown = (self.ivars().handler.borrow())(raw);
+        self.ivars().value.set(shown);
+        self.setNeedsDisplay(true);
+    }
+}
+
+// ---------- BandSlider (vertical, for the EQ) ----------
+
+pub struct BandSliderIvars {
+    value: Cell<f64>, // dB, -12 to 12
+    /// Called while dragging with the dB value. Returns the value to show.
+    handler: RefCell<Box<dyn Fn(f64) -> f64>>,
+}
+
+const BAND_RANGE: f64 = 12.0;
+
+define_class!(
+    #[unsafe(super = NSView)]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = BandSliderIvars]
+    pub struct BandSlider;
+
+    unsafe impl NSObjectProtocol for BandSlider {}
+
+    impl BandSlider {
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, _dirty: NSRect) {
+            let bounds = self.bounds();
+            let center_x = bounds.size.width / 2.0;
+            let travel = bounds.size.height - KNOB;
+            let value = self.ivars().value.get();
+            let knob_y = (value + BAND_RANGE) / (2.0 * BAND_RANGE) * travel;
+            let zero_y = travel / 2.0 + KNOB / 2.0;
+
+            let track = NSRect::new(NSPoint::new(center_x - TRACK_HEIGHT / 2.0, 0.0), NSSize::new(TRACK_HEIGHT, bounds.size.height));
+            white_alpha(0.2).setFill(); // a gray track vanishes on the glass behind the panel
+            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(track, 2.0, 2.0).fill();
+
+            // Filled from the 0 dB line to the knob.
+            let knob_center = knob_y + KNOB / 2.0;
+            let (low, high) = if knob_center < zero_y { (knob_center, zero_y) } else { (zero_y, knob_center) };
+            gray(WHITE).setFill();
+            let filled = NSRect::new(NSPoint::new(center_x - TRACK_HEIGHT / 2.0, low), NSSize::new(TRACK_HEIGHT, high - low));
+            NSBezierPath::bezierPathWithRect(filled).fill();
+
+            // 0 dB tick
+            gray(BUTTON_LINE).setFill();
+            NSBezierPath::bezierPathWithRect(NSRect::new(NSPoint::new(center_x - 7.0, zero_y - 0.5), NSSize::new(14.0, 1.0))).fill();
+
+            gray(WHITE).setFill();
+            NSBezierPath::bezierPathWithOvalInRect(NSRect::new(NSPoint::new(center_x - KNOB / 2.0, knob_y), NSSize::new(KNOB, KNOB))).fill();
+        }
+
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, event: &NSEvent) {
+            self.update_from(event);
+        }
+
+        #[unsafe(method(mouseDragged:))]
+        fn mouse_dragged(&self, event: &NSEvent) {
+            self.update_from(event);
+        }
+
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> bool {
+            true
+        }
+
+        #[unsafe(method(intrinsicContentSize))]
+        fn intrinsic_content_size(&self) -> NSSize {
+            NSSize::new(24.0, 130.0)
+        }
+    }
+);
+
+impl BandSlider {
+    pub fn new(mtm: MainThreadMarker, value: f64, handler: impl Fn(f64) -> f64 + 'static) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(BandSliderIvars { value: Cell::new(value), handler: RefCell::new(Box::new(handler)) });
+        unsafe { msg_send![super(this), init] }
+    }
+
+    /// For presets: moves the knob without calling the handler.
+    pub fn set_value(&self, value: f64) {
+        self.ivars().value.set(value);
+        self.setNeedsDisplay(true);
+    }
+
+    fn update_from(&self, event: &NSEvent) {
+        let point = self.convertPoint_fromView(event.locationInWindow(), None);
+        let travel = (self.bounds().size.height - KNOB).max(1.0);
+        let raw = (point.y - KNOB / 2.0) / travel * (2.0 * BAND_RANGE) - BAND_RANGE;
+        // Half-dB steps, and a small zone around 0 that snaps to flat.
+        let stepped = (raw.clamp(-BAND_RANGE, BAND_RANGE) * 2.0).round() / 2.0;
+        let snapped = if stepped.abs() <= 0.5 { 0.0 } else { stepped };
+        let shown = (self.ivars().handler.borrow())(snapped);
         self.ivars().value.set(shown);
         self.setNeedsDisplay(true);
     }

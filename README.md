@@ -8,7 +8,13 @@ Based on FineTune by Ronit Singh. This port keeps the GPL-3.0 license and the or
 
 - Phase 1 (one tap from Rust): passed. Volume drops, `kill -9` does not leave the app muted.
 - Phase 2 (volume engine): code done, tests pass. Gate: a full day of use without lost sound.
-- Phase 3 to 5: not started (meeting room: output/mic switching, UI, EQ).
+- Phase 3 (meeting room): code done, waiting for the meeting-room test. Output and mic priority (the device you chose
+  last is on top; plugging or unplugging goes to the top present one), software volume for outputs without a volume
+  control (HDMI TV, Multi-Output), a volume per device inside a Multi-Output, and fixes for FineTune's macOS 27 bugs
+  (#491, #501, #483, #512, #493). Apps on a call are left untapped.
+- Phase 4: not started (Settings window, login item, hotkeys, F11/F12).
+- Phase 5 (EQ): 10-band EQ per app with FineTune's 20 presets, in a second popover (EQ button on each app card).
+  CLI: `laras-rs eq <bundle> flat|<10 dB values>`. Not yet tried on a live call or in the meeting room.
 
 ## Menu bar app
 
@@ -23,14 +29,15 @@ audio recording permission. Styling, hotkeys, F11/F12 and login item are still p
 
 The look follows the mockup in the plan: OUTPUT (device list only when external gear exists, plus volume),
 MIC (same rule), APPS cards with 1x/2x boost and Mute, Reset all. Widgets are drawn by hand in `src/widgets.rs`.
-EQ is phase 5. Settings (hotkeys, login item) are not there yet.
+Settings (hotkeys, login item) are not there yet.
 
 Icon: five bars in a symmetric arch. "Laras" is a gamelan tuning, "selaras" means in harmony; the bars read as an
 audio level and as a row of gamelan keys. Regenerate with `swift scripts/make-icon.swift` and
 `iconutil -c icns assets/AppIcon.iconset -o assets/AppIcon.icns`.
 
 Debug aid: `open --env LARAS_SHOW_POPOVER=1 target/Laras-rs.app` opens the popover at start and keeps it open,
-so it can be screenshotted (`screencapture -l <window id>`).
+so it can be screenshotted (`screencapture -l <window id>`). Add `--env LARAS_SHOW_EQ=<bundle id>` to open that
+app's EQ panel too.
 
 ## Use from the command line (phase 2)
 
@@ -53,8 +60,9 @@ $B reset com.ardia.browser       # back to normal
 Settings live in `~/Library/Application Support/Laras-rs/settings.json`. Helpers of an app
 (`com.ardia.browser.helper`) follow the app's key.
 
-An app only gets a tap while its sound is changed (volume not 100%, muted, or boosted). Volume within 3% of 100%
-snaps to 100%. Apps that are not in settings are never tapped.
+An app only gets a tap while its sound is changed (volume not 100%, muted, boosted, or EQ not flat). Volume within 3%
+of 100% snaps to 100%, and the tap is released after 3 seconds at 100%. Apps that are not in settings are never
+tapped, except while the software output volume is below 100%.
 
 Needs macOS 15.4+ and the audio recording permission for the terminal you run it from.
 

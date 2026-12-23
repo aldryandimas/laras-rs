@@ -1,6 +1,7 @@
 // One process tap: process tap -> private aggregate device -> IOProc that applies gain.
 // Same flow as FineTune's ProcessTapController.
 
+use std::cell::RefCell;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
@@ -16,6 +17,7 @@ use objc2_core_foundation::CFDictionary;
 use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSString, NSUUID};
 
 use crate::audio::read_property;
+use crate::eq::{shared_band_gains, store_band_gains, Equalizer, SharedBandGains, BAND_COUNT};
 use crate::limiter::soft_limit;
 
 type IoBlock = RcBlock<
@@ -31,12 +33,18 @@ pub struct Tap {
     started: bool,
     _block: Option<IoBlock>, // must outlive the IOProc, dropped after Drop::drop below
     gain: Arc<AtomicU32>,
+    eq_gains: Arc<SharedBandGains>,
 }
 
 impl Tap {
     /// Takes effect within about 30 ms, smoothly.
     pub fn set_gain(&self, gain: f32) {
         self.gain.store(gain.to_bits(), Ordering::Relaxed);
+    }
+
+    /// The bands ease to the new gains over a few audio buffers.
+    pub fn set_eq(&self, gains_db: &[f32; BAND_COUNT]) {
+        store_band_gains(&self.eq_gains, gains_db);
     }
 }
 
@@ -101,10 +109,17 @@ fn aggregate_description(output_uid: &str, tap_uuid: &str) -> Retained<NSDiction
     )
 }
 
-/// Copies tapped audio to the output, multiplied by the gain, then limited.
+/// Copies tapped audio to the output: EQ, then the gain, then the limiter.
 /// Runs on the audio thread: no allocation, no locks, only atomics.
 /// `ramp` is how much of the gap to the target gain is closed per sample.
-pub fn process_audio(input: &AudioBufferList, output: &mut AudioBufferList, gain: &AtomicU32, smoothed: &AtomicU32, ramp: f32) {
+pub fn process_audio(
+    input: &AudioBufferList,
+    output: &mut AudioBufferList,
+    gain: &AtomicU32,
+    smoothed: &AtomicU32,
+    ramp: f32,
+    equalizer: &mut Equalizer,
+) {
     let target = f32::from_bits(gain.load(Ordering::Relaxed));
     let mut current = f32::from_bits(smoothed.load(Ordering::Relaxed));
 
@@ -123,13 +138,15 @@ pub fn process_audio(input: &AudioBufferList, output: &mut AudioBufferList, gain
         };
         let in_samples = (inp.mDataByteSize as usize / 4).min(out_samples);
         let in_data = inp.mData as *const f32;
+        let channels = (inp.mNumberChannels as usize).max(1);
 
         // Every buffer ramps from the same starting gain, so channels stay in step.
         let mut buffer_gain = current;
         for sample_index in 0..in_samples {
             buffer_gain += (target - buffer_gain) * ramp;
             let sample = unsafe { *in_data.add(sample_index) };
-            unsafe { *out_data.add(sample_index) = soft_limit(sample * buffer_gain) };
+            let equalized = equalizer.process(sample, index * channels + sample_index % channels);
+            unsafe { *out_data.add(sample_index) = soft_limit(equalized * buffer_gain) };
         }
         if in_samples < out_samples {
             unsafe { std::ptr::write_bytes(out_data.add(in_samples), 0, out_samples - in_samples) };
@@ -141,9 +158,10 @@ pub fn process_audio(input: &AudioBufferList, output: &mut AudioBufferList, gain
 
 /// `output_uid` is the device the engine recorded as the default. Reading it again here could see a different
 /// one if the output switched in between, and the tap would stay on the wrong device.
-pub fn start_tap(process_ids: &[AudioObjectID], output_uid: &str, initial_gain: f32) -> Result<Tap, String> {
+pub fn start_tap(process_ids: &[AudioObjectID], output_uid: &str, initial_gain: f32, initial_eq: &[f32; BAND_COUNT]) -> Result<Tap, String> {
     let gain = Arc::new(AtomicU32::new(initial_gain.to_bits()));
-    let mut tap = Tap { tap_id: 0, aggregate_id: 0, io_proc_id: None, started: false, _block: None, gain: gain.clone() };
+    let eq_gains = Arc::new(shared_band_gains(initial_eq));
+    let mut tap = Tap { tap_id: 0, aggregate_id: 0, io_proc_id: None, started: false, _block: None, gain: gain.clone(), eq_gains: eq_gains.clone() };
 
     // 1. Process tap, muting the app's own output while tapped.
     let numbers: Vec<Retained<NSNumber>> = process_ids.iter().map(|id| NSNumber::new_u32(*id)).collect();
@@ -172,13 +190,16 @@ pub fn start_tap(process_ids: &[AudioObjectID], output_uid: &str, initial_gain: 
     let sample_rate: f64 = read_property(tap.aggregate_id, kAudioDevicePropertyNominalSampleRate).unwrap_or(48000.0);
     let ramp = 1.0 - (-1.0 / (sample_rate as f32 * 0.030)).exp(); // 30 ms, same as FineTune
     let smoothed = Arc::new(AtomicU32::new(initial_gain.to_bits()));
+    let equalizer = RefCell::new(Equalizer::new(sample_rate, initial_eq)); // only the audio thread touches it
     let block: IoBlock = RcBlock::new(
         move |_now: NonNull<AudioTimeStamp>,
               input: NonNull<AudioBufferList>,
               _input_time: NonNull<AudioTimeStamp>,
               output: NonNull<AudioBufferList>,
               _output_time: NonNull<AudioTimeStamp>| {
-            unsafe { process_audio(input.as_ref(), &mut *output.as_ptr(), &gain, &smoothed, ramp) };
+            let mut equalizer = equalizer.borrow_mut();
+            equalizer.follow(&eq_gains);
+            unsafe { process_audio(input.as_ref(), &mut *output.as_ptr(), &gain, &smoothed, ramp, &mut equalizer) };
         },
     );
     let queue = DispatchQueue::new("laras.audio", None);
@@ -215,12 +236,16 @@ mod tests {
         }
     }
 
+    fn flat_equalizer() -> Equalizer {
+        Equalizer::new(48000.0, &[0.0; BAND_COUNT])
+    }
+
     fn run(input: &mut [f32], output: &mut [f32], gain: f32) {
         let gain_bits = AtomicU32::new(gain.to_bits());
         let smoothed = AtomicU32::new(gain.to_bits()); // already at target, no ramp
         let in_list = buffer_list(input);
         let mut out_list = buffer_list(output);
-        process_audio(&in_list, &mut out_list, &gain_bits, &smoothed, 1.0);
+        process_audio(&in_list, &mut out_list, &gain_bits, &smoothed, 1.0, &mut flat_equalizer());
     }
 
     #[test]
@@ -258,8 +283,27 @@ mod tests {
         let mut in_list = buffer_list(&mut input);
         in_list.mBuffers[0].mDataByteSize = 8;
         let mut out_list = buffer_list(&mut output);
-        process_audio(&in_list, &mut out_list, &gain_bits, &smoothed, 1.0);
+        process_audio(&in_list, &mut out_list, &gain_bits, &smoothed, 1.0, &mut flat_equalizer());
         assert_eq!(output, [0.5, 0.5, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn an_eq_cut_lowers_a_tone_in_that_band() {
+        // 1 kHz at 48 kHz repeats every 48 samples. Mono buffer, one second long.
+        let mut input: Vec<f32> = (0..48000).map(|n| (2.0 * std::f32::consts::PI * 1000.0 * n as f32 / 48000.0).sin() * 0.5).collect();
+        let mut output = vec![0.0; 48000];
+        let mut bands = [0.0; BAND_COUNT];
+        bands[5] = -12.0;
+        let mut equalizer = Equalizer::new(48000.0, &bands);
+        let gain_bits = AtomicU32::new(1.0f32.to_bits());
+        let smoothed = AtomicU32::new(1.0f32.to_bits());
+        let mut in_list = buffer_list(&mut input);
+        in_list.mBuffers[0].mNumberChannels = 1;
+        let mut out_list = buffer_list(&mut output);
+        out_list.mBuffers[0].mNumberChannels = 1;
+        process_audio(&in_list, &mut out_list, &gain_bits, &smoothed, 1.0, &mut equalizer);
+        let settled_peak = output[24000..].iter().fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+        assert!(settled_peak < 0.5 * 0.3, "0.5 cut by 12 dB should be about 0.125, got {settled_peak}");
     }
 
     #[test]
@@ -270,7 +314,7 @@ mod tests {
         let smoothed = AtomicU32::new(1.0f32.to_bits());
         let in_list = buffer_list(&mut input);
         let mut out_list = buffer_list(&mut output);
-        process_audio(&in_list, &mut out_list, &gain_bits, &smoothed, 0.25);
+        process_audio(&in_list, &mut out_list, &gain_bits, &smoothed, 0.25, &mut flat_equalizer());
         assert!(output[0] < 1.0 && output[0] > 0.5, "first sample should only move part of the way");
         assert!(output[7] < output[0], "and keep falling toward silence");
     }

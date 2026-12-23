@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::eq::{self, BAND_COUNT};
+
 /// Volume within this distance of 100% counts as 100%, so the tap can be released.
 const SNAP_TO_UNITY: f32 = 0.03;
 
@@ -15,11 +17,13 @@ pub struct AppSettings {
     pub volume: f32, // 0.0 to 1.0
     pub muted: bool,
     pub boost: u8, // 1 or 2
+    /// Gain in dB for the 10 EQ bands, -12 to +12. All zeros is flat.
+    pub eq_gains: [f32; BAND_COUNT],
 }
 
 impl Default for AppSettings {
     fn default() -> Self {
-        AppSettings { volume: 1.0, muted: false, boost: 1 }
+        AppSettings { volume: 1.0, muted: false, boost: 1, eq_gains: [0.0; BAND_COUNT] }
     }
 }
 
@@ -34,7 +38,12 @@ impl AppSettings {
 
     /// A tap is only needed while something changes the app's sound.
     pub fn needs_tap(&self) -> bool {
-        self.muted || self.volume != 1.0 || self.boost != 1
+        self.muted || self.volume != 1.0 || self.boost != 1 || !eq::is_flat(&self.eq_gains)
+    }
+
+    /// Stores the bands, keeping each one inside what the EQ supports.
+    pub fn set_eq_gains(&mut self, gains_db: [f32; BAND_COUNT]) {
+        self.eq_gains = gains_db.map(eq::clamp_gain);
     }
 
     pub fn set_volume(&mut self, volume: f32) {
@@ -117,12 +126,30 @@ mod tests {
     use super::*;
 
     fn app(volume: f32, muted: bool, boost: u8) -> AppSettings {
-        AppSettings { volume, muted, boost }
+        AppSettings { volume, muted, boost, ..AppSettings::default() }
     }
 
     #[test]
     fn untouched_app_needs_no_tap() {
         assert!(!AppSettings::default().needs_tap());
+    }
+
+    #[test]
+    fn a_non_flat_eq_needs_a_tap_and_a_flat_one_does_not() {
+        let mut settings = AppSettings::default();
+        let mut bands = [0.0; BAND_COUNT];
+        bands[2] = 3.0;
+        settings.set_eq_gains(bands);
+        assert!(settings.needs_tap());
+        settings.set_eq_gains([0.0; BAND_COUNT]);
+        assert!(!settings.needs_tap());
+    }
+
+    #[test]
+    fn eq_gains_are_clamped_when_stored() {
+        let mut settings = AppSettings::default();
+        settings.set_eq_gains([30.0, -30.0, f32::NAN, 5.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(settings.eq_gains[..4], [12.0, -12.0, 0.0, 5.0]);
     }
 
     #[test]

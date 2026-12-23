@@ -12,10 +12,11 @@ use objc2::runtime::AnyObject;
 use objc2::{define_class, msg_send, sel, AllocAnyThread, DefinedClass, MainThreadOnly};
 use objc2_app_kit::*;
 use objc2_core_audio::AudioObjectID;
-use objc2_foundation::{MainThreadMarker, NSData, NSObject, NSObjectProtocol, NSRectEdge, NSSize, NSString};
+use objc2_foundation::{MainThreadMarker, NSData, NSObject, NSObjectProtocol, NSPoint, NSRect, NSRectEdge, NSSize, NSString};
 
 use crate::audio::{default_output_device_uid, describe_processes};
 use crate::devices::{self, Device, DeviceKind};
+use crate::eq::{preset_by_index, preset_name_for, BAND_COUNT, BAND_LABELS, PRESET_GROUPS};
 use crate::engine::{self, bundle_matches_app, has_visible_text, is_system_service};
 use crate::settings::{self, AppSettings, Settings};
 use crate::widgets::*;
@@ -33,6 +34,12 @@ struct ControllerIvars {
     mics: RefCell<Vec<Device>>,
     status_item: OnceCell<Retained<NSStatusItem>>,
     popover: OnceCell<Retained<NSPopover>>,
+    /// The EQ panel of one app, a second popover next to the main one.
+    eq_popover: RefCell<Option<Retained<NSPopover>>>,
+    /// The app and sliders of the open EQ panel, for the preset menu.
+    eq_key: RefCell<String>,
+    eq_sliders: RefCell<Vec<Retained<BandSlider>>>,
+    eq_preset_button: RefCell<Option<Retained<FlatButton>>>,
     engine_thread: RefCell<Option<JoinHandle<()>>>,
 }
 
@@ -61,6 +68,24 @@ define_class!(
                 remember_choice(&self.ivars().settings_path, &mic, false);
             }
             self.refresh_later();
+        }
+
+        #[unsafe(method(eqPresetChosen:))]
+        fn eq_preset_chosen(&self, item: &NSMenuItem) {
+            let Some((_, gains)) = preset_by_index(item.tag() as usize) else { return };
+            let key = self.ivars().eq_key.borrow().clone();
+            edit_app(&self.ivars().settings_path, &key, |app| app.set_eq_gains(gains));
+            for (slider, gain) in self.ivars().eq_sliders.borrow().iter().zip(gains) {
+                slider.set_value(gain as f64);
+            }
+            self.refresh_preset_label();
+        }
+
+        #[unsafe(method(showEqDebug))]
+        fn show_eq_debug(&self) {
+            if let Ok(key) = std::env::var("LARAS_SHOW_EQ") {
+                self.show_eq(&key, &key);
+            }
         }
 
         #[unsafe(method(refresh))]
@@ -191,6 +216,10 @@ fn sub_device_row(mtm: MainThreadMarker, device: &Device, width: f64) -> Retaine
     row
 }
 
+fn preset_button_title(gains: &[f32; BAND_COUNT]) -> String {
+    format!("{} ▾", preset_name_for(gains).unwrap_or("Custom"))
+}
+
 fn menu_bar_icon() -> Option<Retained<NSImage>> {
     let data = NSData::with_bytes(include_bytes!("../assets/menubar@2x.png"));
     let image = NSImage::initWithData(NSImage::alloc(), &data)?;
@@ -220,6 +249,10 @@ impl Controller {
             mics: RefCell::new(Vec::new()),
             status_item: OnceCell::new(),
             popover: OnceCell::new(),
+            eq_popover: RefCell::new(None),
+            eq_key: RefCell::new(String::new()),
+            eq_sliders: RefCell::new(Vec::new()),
+            eq_preset_button: RefCell::new(None),
             engine_thread: RefCell::new(None),
         });
         unsafe { msg_send![super(this), init] }
@@ -276,6 +309,7 @@ impl Controller {
     /// Builds the popover content fresh from the current devices, apps and settings.
     fn show_content(&self) {
         let Some(popover) = self.ivars().popover.get() else { return };
+        self.close_eq(); // its anchor view is about to be replaced
         let mtm = self.mtm();
         let content = self.build_content(mtm);
         let view_controller = NSViewController::new(mtm);
@@ -352,8 +386,9 @@ impl Controller {
         let root = NSBox::new(mtm);
         root.setBoxType(NSBoxType::Custom);
         root.setTitlePosition(NSTitlePosition::NoTitle);
-        // No fill: the popover's own dark glass shows through, so the desktop behind blurs into it.
-        root.setFillColor(&NSColor::clearColor());
+        // Half-black tint over the popover glass: the desktop still blurs through, but bright
+        // wallpapers or video behind it no longer wash out the gray text.
+        root.setFillColor(&NSColor::colorWithSRGBRed_green_blue_alpha(0.0, 0.0, 0.0, 0.5));
         root.setBorderWidth(0.0);
         root.setContentViewMargins(NSSize::new(PADDING, PADDING));
         root.setContentView(Some(&column));
@@ -535,12 +570,22 @@ impl Controller {
             })
         };
 
+        let eq_button = {
+            let controller: Retained<Controller> = unsafe { Retained::retain(self as *const Controller as *mut Controller) }.unwrap();
+            let (key, name) = (key.to_string(), name.to_string());
+            FlatButton::new(mtm, "EQ", !crate::eq::is_flat(&app.eq_gains), move || {
+                controller.show_eq(&key, &name);
+                (false, "EQ".to_string()) // the lit state is drawn from the settings next time the popover opens
+            })
+        };
+
         let who = vertical_stack(mtm, 1.0);
         who.addArrangedSubview(&label(mtm, name, 14.0, true, WHITE));
         who.addArrangedSubview(&label(mtm, if is_playing { "Playing" } else { "Silent" }, 12.0, false, MUTED_TEXT));
 
         let header = horizontal_stack(mtm, 8.0);
         header.addView_inGravity(&who, NSStackViewGravity::Leading);
+        header.addView_inGravity(&eq_button, NSStackViewGravity::Trailing);
         header.addView_inGravity(&boost, NSStackViewGravity::Trailing);
         header.addView_inGravity(&mute, NSStackViewGravity::Trailing);
         fix_width(&header, width);
@@ -553,6 +598,160 @@ impl Controller {
         stack.addArrangedSubview(&slider_row);
 
         card(mtm, &stack)
+    }
+
+    fn close_eq(&self) {
+        if let Some(popover) = self.ivars().eq_popover.borrow_mut().take() {
+            popover.close();
+        }
+    }
+
+    /// Opens the EQ panel of one app beside the place that was clicked.
+    fn show_eq(&self, key: &str, name: &str) {
+        self.close_eq();
+        let mtm = self.mtm();
+        let application = NSApplication::sharedApplication(mtm);
+        let (view, click) = match application.currentEvent().filter(|event| event.r#type() == NSEventType::LeftMouseDown).and_then(|event| {
+            let view = event.window(mtm).and_then(|window| window.contentView())?;
+            let point = view.convertPoint_fromView(event.locationInWindow(), None);
+            Some((view, point))
+        }) {
+            Some(found) => found,
+            // No click to anchor to (the LARAS_SHOW_EQ debug aid): use the middle of the main popover.
+            None => {
+                let Some(view) = self.ivars().popover.get().and_then(|popover| popover.contentViewController()).map(|controller| controller.view()) else {
+                    return;
+                };
+                let middle = NSPoint::new(view.bounds().size.width / 2.0, view.bounds().size.height / 2.0);
+                (view, middle)
+            }
+        };
+
+        let settings = settings::load(&self.ivars().settings_path).unwrap_or_default();
+        let gains = settings.apps.get(key).map_or([0.0; BAND_COUNT], |app| app.eq_gains);
+        let content = self.build_eq_content(mtm, key, name, &gains);
+        let view_controller = NSViewController::new(mtm);
+        view_controller.setView(&content);
+
+        let popover = NSPopover::new(mtm);
+        popover.setBehavior(NSPopoverBehavior::Transient);
+        if let Some(dark) = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }) {
+            popover.setAppearance(Some(&dark));
+        }
+        popover.setContentViewController(Some(&view_controller));
+        popover.setContentSize(content.fittingSize());
+        let anchor = NSRect::new(click, NSSize::new(1.0, 1.0));
+        popover.showRelativeToRect_ofView_preferredEdge(anchor, &view, NSRectEdge::MaxX);
+        *self.ivars().eq_popover.borrow_mut() = Some(popover);
+    }
+
+    fn current_eq_gains(&self) -> [f32; BAND_COUNT] {
+        let settings = settings::load(&self.ivars().settings_path).unwrap_or_default();
+        let key = self.ivars().eq_key.borrow().clone();
+        settings.apps.get(&key).map_or([0.0; BAND_COUNT], |app| app.eq_gains)
+    }
+
+    /// The preset button names the preset in use, or "Custom" after a slider was moved by hand.
+    fn refresh_preset_label(&self) {
+        if let Some(button) = self.ivars().eq_preset_button.borrow().as_ref() {
+            button.set_title(&preset_button_title(&self.current_eq_gains()));
+        }
+    }
+
+    fn show_preset_menu(&self) {
+        let mtm = self.mtm();
+        let menu = NSMenu::new(mtm);
+        let target: &AnyObject = self;
+        let mut index = 0;
+        let current = preset_name_for(&self.current_eq_gains());
+        for (group, presets) in PRESET_GROUPS {
+            let header = NSMenuItem::new(mtm);
+            header.setTitle(&NSString::from_str(&group.to_uppercase()));
+            header.setEnabled(false);
+            menu.addItem(&header);
+            for (name, _) in presets.iter() {
+                let item = unsafe {
+                    NSMenuItem::initWithTitle_action_keyEquivalent(
+                        NSMenuItem::alloc(mtm),
+                        &NSString::from_str(name),
+                        Some(sel!(eqPresetChosen:)),
+                        &NSString::from_str(""),
+                    )
+                };
+                item.setTag(index);
+                unsafe { item.setTarget(Some(target)) };
+                if current == Some(*name) {
+                    item.setState(NSControlStateValueOn); // a check mark on the preset in use
+                }
+                menu.addItem(&item);
+                index += 1;
+            }
+            menu.addItem(&NSMenuItem::separatorItem(mtm));
+        }
+        let application = NSApplication::sharedApplication(mtm);
+        if let Some(event) = application.currentEvent() {
+            if let Some(view) = event.window(mtm).and_then(|window| window.contentView()) {
+                NSMenu::popUpContextMenu_withEvent_forView(&menu, &event, &view);
+            }
+        }
+    }
+
+    fn build_eq_content(&self, mtm: MainThreadMarker, key: &str, name: &str, gains: &[f32; BAND_COUNT]) -> Retained<NSBox> {
+        let path = self.ivars().settings_path.clone();
+
+        // one slider per band
+        let controller: Retained<Controller> = unsafe { Retained::retain(self as *const Controller as *mut Controller) }.unwrap();
+        let mut sliders: Vec<Retained<BandSlider>> = Vec::new();
+        let band_row = horizontal_stack(mtm, 6.0);
+        for band in 0..BAND_COUNT {
+            let (path, key, controller) = (path.clone(), key.to_string(), controller.clone());
+            let slider = BandSlider::new(mtm, gains[band] as f64, move |gain_db| {
+                edit_app(&path, &key, |app| {
+                    let mut bands = app.eq_gains;
+                    bands[band] = gain_db as f32;
+                    app.set_eq_gains(bands);
+                });
+                controller.refresh_preset_label();
+                gain_db
+            });
+            let column = vertical_stack(mtm, 4.0);
+            column.addArrangedSubview(&slider);
+            column.addArrangedSubview(&label(mtm, BAND_LABELS[band], 10.0, false, MUTED_TEXT));
+            band_row.addArrangedSubview(&column);
+            sliders.push(slider);
+        }
+
+        // presets: one button that opens a menu grouped like FineTune's
+        *self.ivars().eq_key.borrow_mut() = key.to_string();
+        *self.ivars().eq_sliders.borrow_mut() = sliders;
+        let presets_button = {
+            let controller = controller.clone();
+            let title = preset_button_title(gains);
+            FlatButton::new(mtm, &title, false, move || {
+                controller.show_preset_menu();
+                (false, preset_button_title(&controller.current_eq_gains()))
+            })
+        };
+        *self.ivars().eq_preset_button.borrow_mut() = Some(presets_button.clone());
+
+        let title = horizontal_stack(mtm, 8.0);
+        title.addArrangedSubview(&label(mtm, "EQ", 14.0, true, WHITE));
+        title.addArrangedSubview(&label(mtm, name, 12.0, false, MUTED_TEXT));
+        title.addArrangedSubview(&label(mtm, "±12 dB", 12.0, false, MUTED_TEXT));
+
+        let column = vertical_stack(mtm, 10.0);
+        column.addArrangedSubview(&title);
+        column.addArrangedSubview(&band_row);
+        column.addArrangedSubview(&presets_button);
+
+        let root = NSBox::new(mtm);
+        root.setBoxType(NSBoxType::Custom);
+        root.setTitlePosition(NSTitlePosition::NoTitle);
+        root.setFillColor(&NSColor::clearColor());
+        root.setBorderWidth(0.0);
+        root.setContentViewMargins(NSSize::new(PADDING, PADDING));
+        root.setContentView(Some(&column));
+        root
     }
 
     fn build_footer(&self, mtm: MainThreadMarker) -> Retained<NSStackView> {
@@ -628,6 +827,10 @@ pub fn run_app(settings_path: PathBuf) -> Result<(), String> {
         }
         let nothing: Option<&AnyObject> = None;
         let _: () = unsafe { msg_send![&*controller, performSelector: sel!(togglePopover:), withObject: nothing, afterDelay: 0.8f64] };
+        // Debug aid: LARAS_SHOW_EQ=<bundle id> (with LARAS_SHOW_POPOVER) also opens that app's EQ panel.
+        if std::env::var("LARAS_SHOW_EQ").is_ok() {
+            let _: () = unsafe { msg_send![&*controller, performSelector: sel!(showEqDebug), withObject: nothing, afterDelay: 1.6f64] };
+        }
     }
     app.run();
     Ok(())

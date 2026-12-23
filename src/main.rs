@@ -8,6 +8,7 @@
 //   laras-rs set <bundle> <0-1>      volume, 0.0 to 1.0
 //   laras-rs mute|unmute <bundle>
 //   laras-rs boost <bundle> <1|2>
+//   laras-rs eq <bundle> flat|<10 dB values>   EQ bands 31Hz to 16kHz, each -12 to 12
 //   laras-rs reset <bundle>          back to normal, forget the app
 //
 // set/mute/boost only edit settings.json. A running engine picks the change up within half a second.
@@ -15,6 +16,7 @@
 mod audio;
 mod devices;
 mod engine;
+mod eq;
 mod limiter;
 mod settings;
 mod tap;
@@ -32,7 +34,7 @@ extern "C" fn handle_signal(_signal: i32) {
     QUIT.store(true, Ordering::SeqCst);
 }
 
-const USAGE: &str = "usage: laras-rs [app] | list | devices | run | status | set <bundle> <0-1> | mute <bundle> | unmute <bundle> | boost <bundle> <1|2> | reset <bundle>";
+const USAGE: &str = "usage: laras-rs [app] | list | devices | run | status | set <bundle> <0-1> | mute <bundle> | unmute <bundle> | boost <bundle> <1|2> | eq <bundle> flat|<10 dB values> | reset <bundle>";
 
 fn describe(app: &AppSettings) -> String {
     format!("volume {:.0}%  boost {}x  {}", app.volume * 100.0, app.boost, if app.muted { "MUTED" } else { "" })
@@ -53,7 +55,7 @@ fn run() -> Result<(), String> {
     let command = args.first().map(|arg| arg.as_str());
     let bundle = args.get(1).cloned().unwrap_or_default();
 
-    let needs_bundle = matches!(command, Some("set" | "mute" | "unmute" | "boost" | "reset"));
+    let needs_bundle = matches!(command, Some("set" | "mute" | "unmute" | "boost" | "eq" | "reset"));
     if needs_bundle && bundle.is_empty() {
         return Err(format!("{} needs an app bundle id (see `laras-rs list`)", command.unwrap_or("")));
     }
@@ -123,6 +125,20 @@ fn run() -> Result<(), String> {
                 let app = settings.apps.entry(bundle.clone()).or_default();
                 app.set_boost(boost)?;
                 Ok(format!("{bundle}: {}", describe(app)))
+            })
+        }
+        Some("eq") => {
+            let values = &args[2.min(args.len())..];
+            let bands: [f32; eq::BAND_COUNT] = if values == ["flat"] {
+                [0.0; eq::BAND_COUNT]
+            } else {
+                let parsed: Vec<f32> = values.iter().filter_map(|value| value.parse().ok()).collect();
+                parsed.try_into().map_err(|_| format!("eq needs flat or {} numbers in dB", eq::BAND_COUNT))?
+            };
+            edit_settings(&path, |settings| {
+                let app = settings.apps.entry(bundle.clone()).or_default();
+                app.set_eq_gains(bands);
+                Ok(format!("{bundle}: EQ {:?}", app.eq_gains))
             })
         }
         Some("reset") => edit_settings(&path, |settings| {

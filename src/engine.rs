@@ -10,6 +10,7 @@ use objc2_core_audio::AudioObjectID;
 
 use crate::audio::{default_output_device_uid, describe_processes, AudioProcess};
 use crate::devices;
+use crate::eq::BAND_COUNT;
 use crate::settings::{self, top_priority, AppSettings, Settings};
 use crate::tap::{start_tap, Tap};
 
@@ -115,6 +116,7 @@ impl Engine {
             return;
         };
         running.tap.set_gain(gain);
+        running.tap.set_eq(&[0.0; BAND_COUNT]); // needs_tap is false, so the EQ is flat
         let since = *self.at_unity_since.entry(key.to_string()).or_insert_with(Instant::now);
         if since.elapsed() >= KEEP_TAP_AT_UNITY_FOR {
             self.taps.remove(key);
@@ -227,6 +229,7 @@ impl Engine {
                 // Helpers that quit are harmless. Only a new process needs a new tap.
                 if process_ids.iter().all(|id| running.process_ids.contains(id)) {
                     running.tap.set_gain(gain);
+                    running.tap.set_eq(&app.eq_gains);
                     continue;
                 }
                 self.taps.remove(key);
@@ -238,7 +241,7 @@ impl Engine {
             let Some(output_uid) = self.output_uid.clone() else {
                 continue;
             };
-            match start_tap(&process_ids, &output_uid, gain) {
+            match start_tap(&process_ids, &output_uid, gain, &app.eq_gains) {
                 Ok(tap) => {
                     self.log(&format!("tap on   {key} ({} processes), gain {:.2}", process_ids.len(), gain));
                     self.retry_after.remove(key);
@@ -309,7 +312,7 @@ mod tests {
     #[test]
     fn other_audio_apps_are_managed_at_default_settings_and_helpers_are_not_tapped_twice() {
         let mut settings = Settings::default();
-        settings.apps.insert("com.ardia.browser".to_string(), AppSettings { volume: 0.5, muted: false, boost: 1 });
+        settings.apps.insert("com.ardia.browser".to_string(), AppSettings { volume: 0.5, ..AppSettings::default() });
         let processes: Vec<String> =
             ["com.ardia.browser.helper", "com.tv.player.helper", "com.tv.player", "", "com.other"].map(String::from).to_vec();
         let apps = apps_to_manage(&settings, &processes);
