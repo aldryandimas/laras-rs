@@ -11,6 +11,18 @@ use crate::eq::{self, BAND_COUNT};
 /// Volume within this distance of 100% counts as 100%, so the tap can be released.
 const SNAP_TO_UNITY: f32 = 0.03;
 
+/// Where the sound of one app goes. Devices are UIDs.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputRouting {
+    /// Follows the default output, like every app does without Laras.
+    #[default]
+    SystemDefault,
+    Single(String),
+    /// The same sound on every device in the list. The first one is the clock.
+    Multi(Vec<String>),
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct AppSettings {
@@ -19,11 +31,12 @@ pub struct AppSettings {
     pub boost: u8, // 1 or 2
     /// Gain in dB for the 10 EQ bands, -12 to +12. All zeros is flat.
     pub eq_gains: [f32; BAND_COUNT],
+    pub output: OutputRouting,
 }
 
 impl Default for AppSettings {
     fn default() -> Self {
-        AppSettings { volume: 1.0, muted: false, boost: 1, eq_gains: [0.0; BAND_COUNT] }
+        AppSettings { volume: 1.0, muted: false, boost: 1, eq_gains: [0.0; BAND_COUNT], output: OutputRouting::SystemDefault }
     }
 }
 
@@ -36,9 +49,13 @@ impl AppSettings {
         self.volume * self.boost as f32
     }
 
-    /// A tap is only needed while something changes the app's sound.
+    /// A tap is only needed while something changes the app's sound, or sends it somewhere else.
     pub fn needs_tap(&self) -> bool {
-        self.muted || self.volume != 1.0 || self.boost != 1 || !eq::is_flat(&self.eq_gains)
+        self.muted || self.volume != 1.0 || self.boost != 1 || !eq::is_flat(&self.eq_gains) || self.output != OutputRouting::SystemDefault
+    }
+
+    pub fn follows_default_output(&self) -> bool {
+        self.output == OutputRouting::SystemDefault
     }
 
     /// Stores the bands, keeping each one inside what the EQ supports.
@@ -73,6 +90,51 @@ pub struct Settings {
     pub muted_outputs: Vec<String>,
     /// F11/F12 change the software volume of outputs that have no volume control of their own.
     pub media_keys: bool,
+}
+
+/// The devices an app plays on right now: the ones it chose that are plugged in.
+/// An app that follows the default, or whose devices are all unplugged, plays on the default output.
+pub fn target_outputs(routing: &OutputRouting, present: &[String], default_uid: &str) -> Vec<String> {
+    let chosen: Vec<String> = match routing {
+        OutputRouting::SystemDefault => Vec::new(),
+        OutputRouting::Single(uid) => vec![uid.clone()],
+        OutputRouting::Multi(uids) => uids.clone(),
+    };
+    let plugged_in: Vec<String> = chosen.into_iter().filter(|uid| present.contains(uid)).collect();
+    if plugged_in.is_empty() {
+        return vec![default_uid.to_string()];
+    }
+    plugged_in
+}
+
+/// The Single choice that comes out of the current one: the first device of a Multi list, or the default.
+pub fn switch_to_single(routing: &OutputRouting) -> OutputRouting {
+    match routing {
+        OutputRouting::Multi(uids) => match uids.first() {
+            Some(first) => OutputRouting::Single(first.clone()),
+            None => OutputRouting::SystemDefault,
+        },
+        other => other.clone(),
+    }
+}
+
+/// The Multi choice that comes out of the current one. The app keeps playing where it played:
+/// on its single device, or on the default output when it followed the default.
+pub fn switch_to_multi(routing: &OutputRouting, default_uid: &str) -> OutputRouting {
+    match routing {
+        OutputRouting::SystemDefault => OutputRouting::Multi(vec![default_uid.to_string()]),
+        OutputRouting::Single(uid) => OutputRouting::Multi(vec![uid.clone()]),
+        multi => multi.clone(),
+    }
+}
+
+/// Ticks or unticks a device in a Multi list. Keeps the order, and never lists a device twice.
+pub fn toggle_in_multi(uids: &mut Vec<String>, uid: &str) {
+    if uids.iter().any(|known| known == uid) {
+        uids.retain(|known| known != uid);
+    } else {
+        uids.push(uid.to_string());
+    }
 }
 
 /// Puts `uid` at the top of a priority list.
@@ -363,5 +425,67 @@ mod tests {
         fs::write(&broken, "{ not json").unwrap();
         assert!(load(&broken).is_err());
         fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn an_app_sent_to_a_device_needs_a_tap_even_at_100_percent() {
+        let mut settings = AppSettings::default();
+        assert!(!settings.needs_tap());
+        settings.output = OutputRouting::Single("tv".to_string());
+        assert!(settings.needs_tap());
+        settings.output = OutputRouting::Multi(uids(&["tv", "pods"]));
+        assert!(settings.needs_tap());
+    }
+
+    #[test]
+    fn target_outputs_are_the_chosen_devices_that_are_plugged_in() {
+        let present = uids(&["speakers", "tv", "pods"]);
+        assert_eq!(target_outputs(&OutputRouting::SystemDefault, &present, "speakers"), uids(&["speakers"]));
+        assert_eq!(target_outputs(&OutputRouting::Single("tv".to_string()), &present, "speakers"), uids(&["tv"]));
+        let multi = OutputRouting::Multi(uids(&["pods", "gone", "tv"]));
+        assert_eq!(target_outputs(&multi, &present, "speakers"), uids(&["pods", "tv"]));
+    }
+
+    #[test]
+    fn an_app_whose_devices_are_all_unplugged_falls_back_to_the_default_output() {
+        let present = uids(&["speakers"]);
+        assert_eq!(target_outputs(&OutputRouting::Single("tv".to_string()), &present, "speakers"), uids(&["speakers"]));
+        assert_eq!(target_outputs(&OutputRouting::Multi(Vec::new()), &present, "speakers"), uids(&["speakers"]));
+    }
+
+    #[test]
+    fn toggling_a_device_in_a_multi_list_adds_it_once_and_removes_it() {
+        let mut list = uids(&["tv"]);
+        toggle_in_multi(&mut list, "pods");
+        assert_eq!(list, uids(&["tv", "pods"]));
+        toggle_in_multi(&mut list, "tv");
+        assert_eq!(list, uids(&["pods"]));
+    }
+
+    #[test]
+    fn routing_survives_a_save_and_old_settings_without_it_still_load() {
+        let multi = OutputRouting::Multi(uids(&["tv", "pods"]));
+        let text = serde_json::to_string(&multi).unwrap();
+        assert_eq!(serde_json::from_str::<OutputRouting>(&text).unwrap(), multi);
+
+        let old_file = r#"{"apps": {"com.ardia.browser": {"volume": 0.5}}}"#;
+        let settings: Settings = serde_json::from_str(old_file).unwrap();
+        assert_eq!(settings.apps["com.ardia.browser"].output, OutputRouting::SystemDefault);
+    }
+
+    #[test]
+    fn switching_to_multi_keeps_playing_where_the_app_played() {
+        assert_eq!(switch_to_multi(&OutputRouting::SystemDefault, "speakers"), OutputRouting::Multi(uids(&["speakers"])));
+        assert_eq!(switch_to_multi(&OutputRouting::Single("tv".to_string()), "speakers"), OutputRouting::Multi(uids(&["tv"])));
+        let multi = OutputRouting::Multi(uids(&["tv", "pods"]));
+        assert_eq!(switch_to_multi(&multi, "speakers"), multi);
+    }
+
+    #[test]
+    fn switching_to_single_keeps_the_first_device_or_falls_back_to_the_default() {
+        assert_eq!(switch_to_single(&OutputRouting::Multi(uids(&["tv", "pods"]))), OutputRouting::Single("tv".to_string()));
+        assert_eq!(switch_to_single(&OutputRouting::Multi(Vec::new())), OutputRouting::SystemDefault);
+        assert_eq!(switch_to_single(&OutputRouting::SystemDefault), OutputRouting::SystemDefault);
+        assert_eq!(switch_to_single(&OutputRouting::Single("tv".to_string())), OutputRouting::Single("tv".to_string()));
     }
 }

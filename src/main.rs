@@ -9,6 +9,7 @@
 //   laras-rs mute|unmute <bundle>
 //   laras-rs boost <bundle> <1|2>
 //   laras-rs eq <bundle> flat|<10 dB values>   EQ bands 31Hz to 16kHz, each -12 to 12
+//   laras-rs route <bundle> default|single <uid>|multi <uid>...   which output devices the app plays on
 //   laras-rs reset <bundle>          back to normal, forget the app
 //
 // set/mute/boost only edit settings.json. A running engine picks the change up within half a second.
@@ -29,7 +30,7 @@ mod widgets;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use settings::{AppSettings, Settings};
+use settings::{AppSettings, OutputRouting, Settings};
 
 static QUIT: AtomicBool = AtomicBool::new(false);
 
@@ -37,10 +38,15 @@ extern "C" fn handle_signal(_signal: i32) {
     QUIT.store(true, Ordering::SeqCst);
 }
 
-const USAGE: &str = "usage: laras-rs [app] | list | devices | run | status | set <bundle> <0-1> | mute <bundle> | unmute <bundle> | boost <bundle> <1|2> | eq <bundle> flat|<10 dB values> | reset <bundle>";
+const USAGE: &str = "usage: laras-rs [app] | list | devices | run | status | set <bundle> <0-1> | mute <bundle> | unmute <bundle> | boost <bundle> <1|2> | eq <bundle> flat|<10 dB values> | route <bundle> default|single <uid>|multi <uid>... | reset <bundle>";
 
 fn describe(app: &AppSettings) -> String {
-    format!("volume {:.0}%  boost {}x  {}", app.volume * 100.0, app.boost, if app.muted { "MUTED" } else { "" })
+    let output = match &app.output {
+        OutputRouting::SystemDefault => String::new(),
+        OutputRouting::Single(uid) => format!("  output {uid}"),
+        OutputRouting::Multi(uids) => format!("  outputs {}", uids.join(", ")),
+    };
+    format!("volume {:.0}%  boost {}x  {}{output}", app.volume * 100.0, app.boost, if app.muted { "MUTED" } else { "" })
 }
 
 /// Loads settings, applies one change, saves them.
@@ -58,7 +64,7 @@ fn run() -> Result<(), String> {
     let command = args.first().map(|arg| arg.as_str());
     let bundle = args.get(1).cloned().unwrap_or_default();
 
-    let needs_bundle = matches!(command, Some("set" | "mute" | "unmute" | "boost" | "eq" | "reset"));
+    let needs_bundle = matches!(command, Some("set" | "mute" | "unmute" | "boost" | "eq" | "route" | "reset"));
     if needs_bundle && bundle.is_empty() {
         return Err(format!("{} needs an app bundle id (see `laras-rs list`)", command.unwrap_or("")));
     }
@@ -77,7 +83,7 @@ fn run() -> Result<(), String> {
             println!("outputs:");
             for device in devices::output_devices()? {
                 let volume = devices::volume(device.id).map_or("no volume control".to_string(), |v| format!("{:.0}%", v * 100.0));
-                println!("  {} {:<28} {:?}{}  {volume}", if device.id == default_out { "*" } else { " " }, device.name, device.kind(), if device.is_external() { " external" } else { "" });
+                println!("  {} {:<28} {:?}{}  {volume}  uid {}", if device.id == default_out { "*" } else { " " }, device.name, device.kind(), if device.is_external() { " external" } else { "" }, device.uid);
                 for inside in devices::sub_devices(device.id) {
                     let inside_volume = devices::volume(inside.id).map_or("no volume control".to_string(), |v| format!("{:.0}%", v * 100.0));
                     println!("        - {:<26} {inside_volume}", inside.name);
@@ -142,6 +148,20 @@ fn run() -> Result<(), String> {
                 let app = settings.apps.entry(bundle.clone()).or_default();
                 app.set_eq_gains(bands);
                 Ok(format!("{bundle}: EQ {:?}", app.eq_gains))
+            })
+        }
+        Some("route") => {
+            let uids = &args[3.min(args.len())..];
+            let routing = match (args.get(2).map(|mode| mode.as_str()), uids) {
+                (Some("default"), []) => OutputRouting::SystemDefault,
+                (Some("single"), [uid]) => OutputRouting::Single(uid.clone()),
+                (Some("multi"), [_, ..]) => OutputRouting::Multi(uids.to_vec()),
+                _ => return Err("route needs default, single <uid> or multi <uid>... (uids are in `laras-rs devices`)".to_string()),
+            };
+            edit_settings(&path, |settings| {
+                let app = settings.apps.entry(bundle.clone()).or_default();
+                app.output = routing;
+                Ok(format!("{bundle}: {}", describe(app)))
             })
         }
         Some("reset") => edit_settings(&path, |settings| {

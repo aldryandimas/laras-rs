@@ -21,7 +21,7 @@ use crate::eq::{preset_by_index, preset_name_for, BAND_COUNT, BAND_LABELS, PRESE
 use crate::engine::{self, bundle_matches_app, has_visible_text, is_system_service};
 use crate::login_item;
 use crate::media_keys::MediaKeys;
-use crate::settings::{self, complete_priority, move_among_present, AppSettings, Settings};
+use crate::settings::{self, complete_priority, move_among_present, switch_to_multi, switch_to_single, toggle_in_multi, AppSettings, OutputRouting, Settings};
 use crate::widgets::*;
 
 pub static QUIT: AtomicBool = AtomicBool::new(false);
@@ -44,6 +44,12 @@ struct ControllerIvars {
     popover: OnceCell<Retained<NSPopover>>,
     /// The EQ panel of one app, a second popover next to the main one.
     eq_popover: RefCell<Option<Retained<NSPopover>>>,
+    /// The output devices panel of one app (Single or Multi), a popover next to the main one like the EQ panel.
+    device_popover: RefCell<Option<Retained<NSPopover>>>,
+    /// The app that panel is for: bundle id and name.
+    device_app: RefCell<(String, String)>,
+    /// The Out button of each app card, to show the routing on it.
+    output_buttons: RefCell<HashMap<String, Retained<FlatButton>>>,
     /// The app and sliders of the open EQ panel, for the preset menu.
     eq_key: RefCell<String>,
     eq_sliders: RefCell<Vec<Retained<BandSlider>>>,
@@ -106,6 +112,18 @@ define_class!(
             if let Ok(key) = std::env::var("LARAS_SHOW_EQ") {
                 self.show_eq(&key, &key);
             }
+        }
+
+        #[unsafe(method(showDevicesDebug))]
+        fn show_devices_debug(&self) {
+            if let Ok(key) = std::env::var("LARAS_SHOW_DEVICES") {
+                self.show_devices(&key, &key);
+            }
+        }
+
+        #[unsafe(method(refreshDevicePanel))]
+        fn refresh_device_panel(&self) {
+            self.rebuild_device_panel();
         }
 
         #[unsafe(method(showSettings))]
@@ -247,6 +265,38 @@ fn sub_device_row(mtm: MainThreadMarker, device: &Device, width: f64) -> Retaine
     row
 }
 
+/// "Out" on the app card; "Out 2" when the app plays on two devices at once.
+fn output_button_title(routing: &OutputRouting) -> String {
+    match routing {
+        OutputRouting::Multi(uids) => format!("Out {}", uids.len()),
+        _ => "Out".to_string(),
+    }
+}
+
+/// One line of the device panel: a mark (radio or check box), the name, and a small line under it.
+/// A row that is not `enabled` is dimmed and does nothing.
+fn route_row(mtm: MainThreadMarker, mark: &str, title: &str, detail: Option<&str>, selected: bool, enabled: bool, width: f64, on_click: impl Fn() + 'static) -> Retained<ClickStack> {
+    let row = ClickStack::new(mtm, move || {
+        if enabled {
+            on_click();
+        }
+    });
+    row.setOrientation(NSUserInterfaceLayoutOrientation::Horizontal);
+    row.setAlignment(NSLayoutAttribute::CenterY);
+    row.setSpacing(8.0);
+
+    let text_color = if enabled { WHITE } else { MUTED_TEXT };
+    let words = vertical_stack(mtm, 1.0);
+    words.addArrangedSubview(&label(mtm, title, 13.0, selected, text_color));
+    if let Some(detail) = detail {
+        words.addArrangedSubview(&label(mtm, detail, 11.0, false, MUTED_TEXT));
+    }
+    row.addView_inGravity(&label(mtm, mark, 14.0, false, text_color), NSStackViewGravity::Leading);
+    row.addView_inGravity(&words, NSStackViewGravity::Leading);
+    fix_width(&row, width);
+    row
+}
+
 fn preset_button_title(gains: &[f32; BAND_COUNT]) -> String {
     format!("{} ▾", preset_name_for(gains).unwrap_or("Custom"))
 }
@@ -310,6 +360,9 @@ impl Controller {
             status_item: OnceCell::new(),
             popover: OnceCell::new(),
             eq_popover: RefCell::new(None),
+            device_popover: RefCell::new(None),
+            device_app: RefCell::new((String::new(), String::new())),
+            output_buttons: RefCell::new(HashMap::new()),
             eq_key: RefCell::new(String::new()),
             eq_sliders: RefCell::new(Vec::new()),
             eq_preset_button: RefCell::new(None),
@@ -382,7 +435,7 @@ impl Controller {
 
     /// While the popover is open: keeps the output volume slider in step with the real volume (the volume keys
     /// change it), and rebuilds the popover when a device or an app came or went, so it does not need reopening.
-    /// Not while a mouse button is down (a drag would break). The rebuild also waits while the EQ panel is open (it would close).
+    /// Not while a mouse button is down (a drag would break). The rebuild also waits while the EQ or device panel is open (it would close).
     fn watch_popover_once(&self) {
         let is_shown = self.ivars().popover.get().is_some_and(|popover| popover.isShown());
         if !is_shown {
@@ -393,8 +446,8 @@ impl Controller {
             self.sync_output_volume();
             let ticks = self.ivars().watch_ticks.get().wrapping_add(1);
             self.ivars().watch_ticks.set(ticks);
-            let eq_is_open = self.ivars().eq_popover.borrow().is_some();
-            if ticks % STRUCTURE_CHECK_EVERY == 0 && !eq_is_open && self.content_signature() != *self.ivars().shown_signature.borrow() {
+            let side_panel_is_open = self.ivars().eq_popover.borrow().is_some() || self.ivars().device_popover.borrow().is_some();
+            if ticks % STRUCTURE_CHECK_EVERY == 0 && !side_panel_is_open && self.content_signature() != *self.ivars().shown_signature.borrow() {
                 self.show_content();
             }
         }
@@ -439,7 +492,7 @@ impl Controller {
     /// Builds the popover content fresh from the current devices, apps and settings.
     fn show_content(&self) {
         let Some(popover) = self.ivars().popover.get() else { return };
-        self.close_eq(); // its anchor view is about to be replaced
+        self.close_side_popovers(); // their anchor view is about to be replaced
         let mtm = self.mtm();
         *self.ivars().shown_signature.borrow_mut() = self.content_signature();
         let content = self.build_content(mtm);
@@ -626,6 +679,7 @@ impl Controller {
         let settings = settings::load(&self.ivars().settings_path).unwrap_or_default();
         let inner_width = POPOVER_WIDTH - 2.0 * PADDING;
         self.ivars().eq_buttons.borrow_mut().clear();
+        self.ivars().output_buttons.borrow_mut().clear();
 
         let column = vertical_stack(mtm, 8.0);
         let add = |view: &NSView| {
@@ -872,12 +926,24 @@ impl Controller {
 
         self.ivars().eq_buttons.borrow_mut().insert(key.to_string(), eq_button.clone());
 
+        let output_button = {
+            let controller = self.retained();
+            let (key, name) = (key.to_string(), name.to_string());
+            FlatButton::new(mtm, &output_button_title(&app.output), !app.follows_default_output(), move || {
+                controller.show_devices(&key, &name);
+                let routing = controller.current_routing(&key);
+                (routing != OutputRouting::SystemDefault, output_button_title(&routing))
+            })
+        };
+        self.ivars().output_buttons.borrow_mut().insert(key.to_string(), output_button.clone());
+
         let who = vertical_stack(mtm, 1.0);
         who.addArrangedSubview(&label(mtm, name, 14.0, true, WHITE));
         who.addArrangedSubview(&label(mtm, if is_playing { "Playing" } else { "Silent" }, 12.0, false, MUTED_TEXT));
 
         let header = horizontal_stack(mtm, 8.0);
         header.addView_inGravity(&who, NSStackViewGravity::Leading);
+        header.addView_inGravity(&output_button, NSStackViewGravity::Trailing);
         header.addView_inGravity(&eq_button, NSStackViewGravity::Trailing);
         header.addView_inGravity(&boost, NSStackViewGravity::Trailing);
         header.addView_inGravity(&mute, NSStackViewGravity::Trailing);
@@ -899,9 +965,19 @@ impl Controller {
         }
     }
 
-    /// Opens the EQ panel of one app beside the place that was clicked.
-    fn show_eq(&self, key: &str, name: &str) {
+    fn close_devices(&self) {
+        if let Some(popover) = self.ivars().device_popover.borrow_mut().take() {
+            popover.close();
+        }
+    }
+
+    fn close_side_popovers(&self) {
         self.close_eq();
+        self.close_devices();
+    }
+
+    /// Opens `content` in a popover beside the place that was clicked (the EQ and device panels use it).
+    fn open_side_popover(&self, content: &NSBox) -> Option<Retained<NSPopover>> {
         let mtm = self.mtm();
         let application = NSApplication::sharedApplication(mtm);
         let (view, click) = match application.currentEvent().filter(|event| event.r#type() == NSEventType::LeftMouseDown).and_then(|event| {
@@ -910,21 +986,16 @@ impl Controller {
             Some((view, point))
         }) {
             Some(found) => found,
-            // No click to anchor to (the LARAS_SHOW_EQ debug aid): use the middle of the main popover.
+            // No click to anchor to (the LARAS_SHOW_EQ and LARAS_SHOW_DEVICES debug aids): use the middle of the main popover.
             None => {
-                let Some(view) = self.ivars().popover.get().and_then(|popover| popover.contentViewController()).map(|controller| controller.view()) else {
-                    return;
-                };
+                let view = self.ivars().popover.get().and_then(|popover| popover.contentViewController()).map(|controller| controller.view())?;
                 let middle = NSPoint::new(view.bounds().size.width / 2.0, view.bounds().size.height / 2.0);
                 (view, middle)
             }
         };
 
-        let settings = settings::load(&self.ivars().settings_path).unwrap_or_default();
-        let gains = settings.apps.get(key).map_or([0.0; BAND_COUNT], |app| app.eq_gains);
-        let content = self.build_eq_content(mtm, key, name, &gains);
         let view_controller = NSViewController::new(mtm);
-        view_controller.setView(&content);
+        view_controller.setView(content);
 
         let popover = NSPopover::new(mtm);
         popover.setBehavior(NSPopoverBehavior::Transient);
@@ -935,7 +1006,140 @@ impl Controller {
         popover.setContentSize(content.fittingSize());
         let anchor = NSRect::new(click, NSSize::new(1.0, 1.0));
         popover.showRelativeToRect_ofView_preferredEdge(anchor, &view, NSRectEdge::MaxX);
-        *self.ivars().eq_popover.borrow_mut() = Some(popover);
+        Some(popover)
+    }
+
+    /// Opens the EQ panel of one app beside the place that was clicked.
+    fn show_eq(&self, key: &str, name: &str) {
+        self.close_side_popovers();
+        let settings = settings::load(&self.ivars().settings_path).unwrap_or_default();
+        let gains = settings.apps.get(key).map_or([0.0; BAND_COUNT], |app| app.eq_gains);
+        let content = self.build_eq_content(self.mtm(), key, name, &gains);
+        if let Some(popover) = self.open_side_popover(&content) {
+            *self.ivars().eq_popover.borrow_mut() = Some(popover);
+        }
+    }
+
+    fn current_routing(&self, key: &str) -> OutputRouting {
+        let settings = settings::load(&self.ivars().settings_path).unwrap_or_default();
+        settings.apps.get(key).map_or(OutputRouting::SystemDefault, |app| app.output.clone())
+    }
+
+    /// Opens the output devices panel of one app: Single (one device) or Multi (several at once).
+    fn show_devices(&self, key: &str, name: &str) {
+        self.close_side_popovers();
+        *self.ivars().device_app.borrow_mut() = (key.to_string(), name.to_string());
+        let content = self.build_device_content(self.mtm(), key, name);
+        if let Some(popover) = self.open_side_popover(&content) {
+            *self.ivars().device_popover.borrow_mut() = Some(popover);
+        }
+    }
+
+    /// Redraws the open panel after a click, and the Out button on the app card.
+    fn rebuild_device_panel(&self) {
+        let Some(popover) = self.ivars().device_popover.borrow().clone() else { return };
+        let (key, name) = self.ivars().device_app.borrow().clone();
+        let mtm = self.mtm();
+        let content = self.build_device_content(mtm, &key, &name);
+        let view_controller = NSViewController::new(mtm);
+        view_controller.setView(&content);
+        popover.setContentViewController(Some(&view_controller));
+        popover.setContentSize(content.fittingSize());
+
+        let routing = self.current_routing(&key);
+        if let Some(button) = self.ivars().output_buttons.borrow().get(&key) {
+            button.set_on(routing != OutputRouting::SystemDefault);
+            button.set_title(&output_button_title(&routing));
+        }
+    }
+
+    fn build_device_content(&self, mtm: MainThreadMarker, key: &str, name: &str) -> Retained<NSBox> {
+        const PANEL_WIDTH: f64 = 260.0;
+        let path = self.ivars().settings_path.clone();
+        let controller = self.retained();
+        let routing = self.current_routing(key);
+        let is_multi = matches!(routing, OutputRouting::Multi(_));
+        let default_uid = default_output_device_uid().unwrap_or_default();
+
+        let mode_button = |title: &'static str, wants_multi: bool| {
+            let (path, key, controller, default_uid) = (path.clone(), key.to_string(), controller.clone(), default_uid.clone());
+            FlatButton::new(mtm, title, is_multi == wants_multi, move || {
+                edit_app(&path, &key, |app| {
+                    app.output = if wants_multi { switch_to_multi(&app.output, &default_uid) } else { switch_to_single(&app.output) };
+                });
+                controller.run_later(sel!(refreshDevicePanel)); // the list changes with the mode, and not mid-click
+                (true, title.to_string())
+            })
+        };
+        let modes = horizontal_stack(mtm, 8.0);
+        modes.addArrangedSubview(&mode_button("Single", false));
+        modes.addArrangedSubview(&mode_button("Multi", true));
+
+        let title = horizontal_stack(mtm, 8.0);
+        title.addArrangedSubview(&label(mtm, "Output", 14.0, true, WHITE));
+        title.addArrangedSubview(&label(mtm, name, 12.0, false, MUTED_TEXT));
+
+        let outputs = devices::output_devices().unwrap_or_default();
+        let default_name = outputs.iter().find(|device| device.uid == default_uid).map_or("", |device| device.name.as_str());
+
+        let list = vertical_stack(mtm, 4.0);
+        let system_row = {
+            let (path, key, controller) = (path.clone(), key.to_string(), controller.clone());
+            let selected = routing == OutputRouting::SystemDefault;
+            let detail = if is_multi { "Not available in multi mode" } else { default_name };
+            route_row(mtm, if selected { "●" } else { "○" }, "System Audio", Some(detail), selected, !is_multi, PANEL_WIDTH, move || {
+                edit_app(&path, &key, |app| app.output = OutputRouting::SystemDefault);
+                controller.run_later(sel!(refreshDevicePanel));
+            })
+        };
+        list.addArrangedSubview(&system_row);
+
+        for device in &outputs {
+            if !devices::sub_devices(device.id).is_empty() {
+                continue; // a Multi-Output of macOS cannot sit inside our own device
+            }
+            let uid = device.uid.clone();
+            let selected = match &routing {
+                OutputRouting::Single(chosen) => *chosen == uid,
+                OutputRouting::Multi(chosen) => chosen.contains(&uid),
+                OutputRouting::SystemDefault => false,
+            };
+            let mark = match (is_multi, selected) {
+                (true, true) => "☑",
+                (true, false) => "☐",
+                (false, true) => "●",
+                (false, false) => "○",
+            };
+            let (path, key, controller) = (path.clone(), key.to_string(), controller.clone());
+            let row = route_row(mtm, mark, &device.name, None, selected, true, PANEL_WIDTH, move || {
+                edit_app(&path, &key, |app| {
+                    app.output = match &app.output {
+                        OutputRouting::Multi(chosen) => {
+                            let mut chosen = chosen.clone();
+                            toggle_in_multi(&mut chosen, &uid);
+                            OutputRouting::Multi(chosen)
+                        }
+                        _ => OutputRouting::Single(uid.clone()),
+                    };
+                });
+                controller.run_later(sel!(refreshDevicePanel));
+            });
+            list.addArrangedSubview(&row);
+        }
+
+        let column = vertical_stack(mtm, 10.0);
+        column.addArrangedSubview(&title);
+        column.addArrangedSubview(&modes);
+        column.addArrangedSubview(&list);
+
+        let root = NSBox::new(mtm);
+        root.setBoxType(NSBoxType::Custom);
+        root.setTitlePosition(NSTitlePosition::NoTitle);
+        root.setFillColor(&NSColor::clearColor());
+        root.setBorderWidth(0.0);
+        root.setContentViewMargins(NSSize::new(PADDING, PADDING));
+        root.setContentView(Some(&column));
+        root
     }
 
     fn current_eq_gains(&self) -> [f32; BAND_COUNT] {
@@ -1145,6 +1349,10 @@ pub fn run_app(settings_path: PathBuf) -> Result<(), String> {
         // Debug aid: LARAS_SHOW_EQ=<bundle id> (with LARAS_SHOW_POPOVER) also opens that app's EQ panel.
         if std::env::var("LARAS_SHOW_EQ").is_ok() {
             let _: () = unsafe { msg_send![&*controller, performSelector: sel!(showEqDebug), withObject: nothing, afterDelay: 1.6f64] };
+        }
+        // Debug aid: LARAS_SHOW_DEVICES=<bundle id> (with LARAS_SHOW_POPOVER) opens that app's device panel.
+        if std::env::var("LARAS_SHOW_DEVICES").is_ok() {
+            let _: () = unsafe { msg_send![&*controller, performSelector: sel!(showDevicesDebug), withObject: nothing, afterDelay: 1.6f64] };
         }
     }
     app.run();
