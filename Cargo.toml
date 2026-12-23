@@ -1,0 +1,16 @@
+[package]
+name = "laras-rs"
+version = "0.1.0"
+edition = "2021"
+description = "Laras: per-app volume mixer for macOS (Rust port of FineTune). Phase 1: one tap, one app."
+license = "GPL-3.0-or-later"
+
+[dependencies]
+block2 = "0.6"
+dispatch2 = "0.3"
+libc = "0.2"
+objc2 = "0.6"
+objc2-core-audio = "0.3.2"
+objc2-core-audio-types = "0.3.2"
+objc2-core-foundation = { version = "0.3.2", features = ["CFString", "CFDictionary"] }
+objc2-foundation = { version = "0.3.2", features = ["NSArray", "NSDictionary", "NSString", "NSValue", "NSUUID", "NSObject"] }
