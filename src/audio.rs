@@ -1,0 +1,114 @@
+// Reading Core Audio properties: processes, default output device.
+
+use std::ffi::c_void;
+use std::ptr::NonNull;
+
+use objc2_core_audio::*;
+use objc2_core_foundation::{CFRetained, CFString};
+
+fn property_address(selector: u32) -> AudioObjectPropertyAddress {
+    AudioObjectPropertyAddress {
+        mSelector: selector,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain,
+    }
+}
+
+/// Reads a fixed-size property (u32, i32, f64, AudioObjectID...) from an audio object.
+pub fn read_property<T: Copy + Default>(object: AudioObjectID, selector: u32) -> Result<T, String> {
+    let mut address = property_address(selector);
+    let mut value = T::default();
+    let mut size = std::mem::size_of::<T>() as u32;
+    let status = unsafe {
+        AudioObjectGetPropertyData(
+            object,
+            NonNull::from(&mut address),
+            0,
+            std::ptr::null(),
+            NonNull::from(&mut size),
+            NonNull::from(&mut value).cast(),
+        )
+    };
+    if status != 0 {
+        return Err(format!("reading property {selector:#x} failed: OSStatus {status}"));
+    }
+    Ok(value)
+}
+
+/// Reads a string property (device UID, bundle ID). Core Audio hands over a +1 CFString.
+pub fn read_string_property(object: AudioObjectID, selector: u32) -> Result<String, String> {
+    let mut address = property_address(selector);
+    let mut string_ref: *const CFString = std::ptr::null();
+    let mut size = std::mem::size_of::<*const CFString>() as u32;
+    let status = unsafe {
+        AudioObjectGetPropertyData(
+            object,
+            NonNull::from(&mut address),
+            0,
+            std::ptr::null(),
+            NonNull::from(&mut size),
+            NonNull::from(&mut string_ref).cast(),
+        )
+    };
+    if status != 0 || string_ref.is_null() {
+        return Err(format!("reading string property {selector:#x} failed: OSStatus {status}"));
+    }
+    // Take ownership of the +1 reference so it is released when `owned` drops.
+    let owned = unsafe { CFRetained::from_raw(NonNull::new_unchecked(string_ref as *mut CFString)) };
+    Ok(owned.to_string())
+}
+
+fn all_audio_processes() -> Result<Vec<AudioObjectID>, String> {
+    let system_object = kAudioObjectSystemObject as AudioObjectID;
+    let mut address = property_address(kAudioHardwarePropertyProcessObjectList);
+    let mut size: u32 = 0;
+    let status = unsafe {
+        AudioObjectGetPropertyDataSize(system_object, NonNull::from(&mut address), 0, std::ptr::null(), NonNull::from(&mut size))
+    };
+    if status != 0 {
+        return Err(format!("process list size failed: OSStatus {status}"));
+    }
+    let count = size as usize / std::mem::size_of::<AudioObjectID>();
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let mut processes = vec![0 as AudioObjectID; count];
+    let status = unsafe {
+        AudioObjectGetPropertyData(
+            system_object,
+            NonNull::from(&mut address),
+            0,
+            std::ptr::null(),
+            NonNull::from(&mut size),
+            NonNull::new(processes.as_mut_ptr() as *mut c_void).unwrap(),
+        )
+    };
+    if status != 0 {
+        return Err(format!("process list failed: OSStatus {status}"));
+    }
+    Ok(processes)
+}
+
+pub struct AudioProcess {
+    pub object_id: AudioObjectID,
+    pub pid: i32,
+    pub bundle_id: String,
+}
+
+pub fn describe_processes() -> Result<Vec<AudioProcess>, String> {
+    let mut result = Vec::new();
+    for object_id in all_audio_processes()? {
+        let pid: i32 = read_property(object_id, kAudioProcessPropertyPID).unwrap_or(-1);
+        let bundle_id = read_string_property(object_id, kAudioProcessPropertyBundleID).unwrap_or_default();
+        result.push(AudioProcess { object_id, pid, bundle_id });
+    }
+    Ok(result)
+}
+
+pub fn default_output_device_uid() -> Result<String, String> {
+    let device: AudioObjectID = read_property(
+        kAudioObjectSystemObject as AudioObjectID,
+        kAudioHardwarePropertyDefaultOutputDevice,
+    )?;
+    read_string_property(device, kAudioDevicePropertyDeviceUID)
+}

@@ -1,0 +1,276 @@
+// One process tap: process tap -> private aggregate device -> IOProc that applies gain.
+// Same flow as FineTune's ProcessTapController.
+
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+
+use block2::RcBlock;
+use dispatch2::DispatchQueue;
+use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
+use objc2::AllocAnyThread;
+use objc2_core_audio::*;
+use objc2_core_audio_types::{AudioBufferList, AudioTimeStamp};
+use objc2_core_foundation::CFDictionary;
+use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSString, NSUUID};
+
+use crate::audio::{default_output_device_uid, read_property};
+use crate::limiter::soft_limit;
+
+type IoBlock = RcBlock<
+    dyn Fn(NonNull<AudioTimeStamp>, NonNull<AudioBufferList>, NonNull<AudioTimeStamp>, NonNull<AudioBufferList>, NonNull<AudioTimeStamp>),
+>;
+
+/// Everything we created. Dropping it tears the tap down in reverse order.
+/// Taps are private and owned by this process, so macOS also removes them if we are killed.
+pub struct Tap {
+    tap_id: AudioObjectID,
+    aggregate_id: AudioObjectID,
+    io_proc_id: AudioDeviceIOProcID,
+    started: bool,
+    _block: Option<IoBlock>, // must outlive the IOProc, dropped after Drop::drop below
+    gain: Arc<AtomicU32>,
+}
+
+impl Tap {
+    /// Takes effect within about 30 ms, smoothly.
+    pub fn set_gain(&self, gain: f32) {
+        self.gain.store(gain.to_bits(), Ordering::Relaxed);
+    }
+}
+
+impl Drop for Tap {
+    fn drop(&mut self) {
+        unsafe {
+            if self.started {
+                AudioDeviceStop(self.aggregate_id, self.io_proc_id);
+            }
+            if self.io_proc_id.is_some() {
+                AudioDeviceDestroyIOProcID(self.aggregate_id, self.io_proc_id);
+            }
+            if self.aggregate_id != 0 {
+                AudioHardwareDestroyAggregateDevice(self.aggregate_id);
+            }
+            if self.tap_id != 0 {
+                AudioHardwareDestroyProcessTap(self.tap_id);
+            }
+        }
+    }
+}
+
+/// Builds the aggregate device description: the output device is the clock, the tap is the input.
+fn aggregate_description(output_uid: &str, tap_uuid: &str) -> Retained<NSDictionary<NSString, AnyObject>> {
+    let text = |value: &str| NSString::from_str(value);
+    let key = |value: &std::ffi::CStr| NSString::from_str(value.to_str().unwrap());
+    let yes = NSNumber::new_bool(true);
+    let no = NSNumber::new_bool(false);
+
+    let sub_device = NSDictionary::from_slices(&[&*key(kAudioSubDeviceUIDKey)], &[&*text(output_uid) as &AnyObject]);
+    let sub_tap = NSDictionary::from_slices(
+        &[&*key(kAudioSubTapUIDKey), &*key(kAudioSubTapDriftCompensationKey)],
+        &[&*text(tap_uuid) as &AnyObject, &*yes as &AnyObject],
+    );
+    let sub_devices = NSArray::from_retained_slice(&[sub_device]);
+    let sub_taps = NSArray::from_retained_slice(&[sub_tap]);
+    let aggregate_uid = NSUUID::new().UUIDString();
+
+    NSDictionary::from_slices(
+        &[
+            &*key(kAudioAggregateDeviceNameKey),
+            &*key(kAudioAggregateDeviceUIDKey),
+            &*key(kAudioAggregateDeviceMainSubDeviceKey),
+            &*key(kAudioAggregateDeviceClockDeviceKey),
+            &*key(kAudioAggregateDeviceIsPrivateKey),
+            &*key(kAudioAggregateDeviceIsStackedKey),
+            &*key(kAudioAggregateDeviceTapAutoStartKey),
+            &*key(kAudioAggregateDeviceSubDeviceListKey),
+            &*key(kAudioAggregateDeviceTapListKey),
+        ],
+        &[
+            &*text("Laras-rs") as &AnyObject,
+            &*aggregate_uid as &AnyObject,
+            &*text(output_uid) as &AnyObject,
+            &*text(output_uid) as &AnyObject,
+            &*yes as &AnyObject,
+            &*no as &AnyObject,
+            &*yes as &AnyObject,
+            &*sub_devices as &AnyObject,
+            &*sub_taps as &AnyObject,
+        ],
+    )
+}
+
+/// Copies tapped audio to the output, multiplied by the gain, then limited.
+/// Runs on the audio thread: no allocation, no locks, only atomics.
+/// `ramp` is how much of the gap to the target gain is closed per sample.
+pub fn process_audio(input: &AudioBufferList, output: &mut AudioBufferList, gain: &AtomicU32, smoothed: &AtomicU32, ramp: f32) {
+    let target = f32::from_bits(gain.load(Ordering::Relaxed));
+    let mut current = f32::from_bits(smoothed.load(Ordering::Relaxed));
+
+    let input_buffers = unsafe { std::slice::from_raw_parts(input.mBuffers.as_ptr(), input.mNumberBuffers as usize) };
+    let output_buffers = unsafe { std::slice::from_raw_parts_mut(output.mBuffers.as_mut_ptr(), output.mNumberBuffers as usize) };
+
+    for (index, out) in output_buffers.iter_mut().enumerate() {
+        let out_samples = out.mDataByteSize as usize / 4;
+        let out_data = out.mData as *mut f32;
+        if out_data.is_null() {
+            continue;
+        }
+        let Some(inp) = input_buffers.get(index).filter(|buffer| !buffer.mData.is_null()) else {
+            unsafe { std::ptr::write_bytes(out_data, 0, out_samples) };
+            continue;
+        };
+        let in_samples = (inp.mDataByteSize as usize / 4).min(out_samples);
+        let in_data = inp.mData as *const f32;
+
+        // Every buffer ramps from the same starting gain, so channels stay in step.
+        let mut buffer_gain = current;
+        for sample_index in 0..in_samples {
+            buffer_gain += (target - buffer_gain) * ramp;
+            let sample = unsafe { *in_data.add(sample_index) };
+            unsafe { *out_data.add(sample_index) = soft_limit(sample * buffer_gain) };
+        }
+        if in_samples < out_samples {
+            unsafe { std::ptr::write_bytes(out_data.add(in_samples), 0, out_samples - in_samples) };
+        }
+        current = buffer_gain;
+    }
+    smoothed.store(current.to_bits(), Ordering::Relaxed);
+}
+
+pub fn start_tap(process_ids: &[AudioObjectID], initial_gain: f32) -> Result<Tap, String> {
+    let gain = Arc::new(AtomicU32::new(initial_gain.to_bits()));
+    let mut tap = Tap { tap_id: 0, aggregate_id: 0, io_proc_id: None, started: false, _block: None, gain: gain.clone() };
+
+    // 1. Process tap, muting the app's own output while tapped.
+    let numbers: Vec<Retained<NSNumber>> = process_ids.iter().map(|id| NSNumber::new_u32(*id)).collect();
+    let process_array = NSArray::from_retained_slice(&numbers);
+    let description = unsafe { CATapDescription::initStereoMixdownOfProcesses(CATapDescription::alloc(), &process_array) };
+    let tap_uuid = NSUUID::new();
+    unsafe {
+        description.setUUID(&tap_uuid);
+        description.setMuteBehavior(CATapMuteBehavior::MutedWhenTapped);
+        description.setPrivate(true);
+    }
+    let status = unsafe { AudioHardwareCreateProcessTap(Some(&description), &mut tap.tap_id) };
+    if status != 0 {
+        return Err(format!("AudioHardwareCreateProcessTap failed: OSStatus {status} (audio recording permission?)"));
+    }
+
+    // 2. Aggregate device on the default output, with the tap as input.
+    let output_uid = default_output_device_uid()?;
+    let aggregate = aggregate_description(&output_uid, &tap_uuid.UUIDString().to_string());
+    let aggregate_dict: &CFDictionary = unsafe { &*(Retained::as_ptr(&aggregate) as *const CFDictionary) };
+    let status = unsafe { AudioHardwareCreateAggregateDevice(aggregate_dict, NonNull::from(&mut tap.aggregate_id)) };
+    if status != 0 {
+        return Err(format!("AudioHardwareCreateAggregateDevice failed: OSStatus {status}"));
+    }
+
+    // 3. IOProc that applies the gain.
+    let sample_rate: f64 = read_property(tap.aggregate_id, kAudioDevicePropertyNominalSampleRate).unwrap_or(48000.0);
+    let ramp = 1.0 - (-1.0 / (sample_rate as f32 * 0.030)).exp(); // 30 ms, same as FineTune
+    let smoothed = Arc::new(AtomicU32::new(initial_gain.to_bits()));
+    let block: IoBlock = RcBlock::new(
+        move |_now: NonNull<AudioTimeStamp>,
+              input: NonNull<AudioBufferList>,
+              _input_time: NonNull<AudioTimeStamp>,
+              output: NonNull<AudioBufferList>,
+              _output_time: NonNull<AudioTimeStamp>| {
+            unsafe { process_audio(input.as_ref(), &mut *output.as_ptr(), &gain, &smoothed, ramp) };
+        },
+    );
+    let queue = DispatchQueue::new("laras.audio", None);
+    let status = unsafe {
+        AudioDeviceCreateIOProcIDWithBlock(NonNull::from(&mut tap.io_proc_id), tap.aggregate_id, Some(&queue), RcBlock::as_ptr(&block))
+    };
+    tap._block = Some(block);
+    if status != 0 {
+        return Err(format!("AudioDeviceCreateIOProcIDWithBlock failed: OSStatus {status}"));
+    }
+
+    let status = unsafe { AudioDeviceStart(tap.aggregate_id, tap.io_proc_id) };
+    if status != 0 {
+        return Err(format!("AudioDeviceStart failed: OSStatus {status}"));
+    }
+    tap.started = true;
+    Ok(tap)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use objc2_core_audio_types::AudioBuffer;
+
+    /// One interleaved buffer over `samples`.
+    fn buffer_list(samples: &mut [f32]) -> AudioBufferList {
+        AudioBufferList {
+            mNumberBuffers: 1,
+            mBuffers: [AudioBuffer {
+                mNumberChannels: 2,
+                mDataByteSize: (samples.len() * 4) as u32,
+                mData: samples.as_mut_ptr() as *mut std::ffi::c_void,
+            }],
+        }
+    }
+
+    fn run(input: &mut [f32], output: &mut [f32], gain: f32) {
+        let gain_bits = AtomicU32::new(gain.to_bits());
+        let smoothed = AtomicU32::new(gain.to_bits()); // already at target, no ramp
+        let in_list = buffer_list(input);
+        let mut out_list = buffer_list(output);
+        process_audio(&in_list, &mut out_list, &gain_bits, &smoothed, 1.0);
+    }
+
+    #[test]
+    fn gain_scales_the_samples() {
+        let mut input = [0.5, -0.5, 0.25, 0.0];
+        let mut output = [9.0; 4];
+        run(&mut input, &mut output, 0.5);
+        assert_eq!(output, [0.25, -0.25, 0.125, 0.0]);
+    }
+
+    #[test]
+    fn zero_gain_is_silence() {
+        let mut input = [0.7, -0.7, 0.3, 0.1];
+        let mut output = [9.0; 4];
+        run(&mut input, &mut output, 0.0);
+        assert_eq!(output, [0.0; 4]);
+    }
+
+    #[test]
+    fn boosted_audio_is_limited_below_full_scale() {
+        let mut input = [0.9, -0.9, 0.5, 0.1];
+        let mut output = [0.0; 4];
+        run(&mut input, &mut output, 2.0);
+        assert!(output[0] < 1.0 && output[0] > 0.95);
+        assert!(output[1] > -1.0 && output[1] < -0.95);
+        assert_eq!(output[3], 0.2); // quiet samples are only boosted
+    }
+
+    #[test]
+    fn output_longer_than_input_is_padded_with_silence() {
+        let mut input = [0.5, 0.5];
+        let mut output = [9.0; 4];
+        let gain_bits = AtomicU32::new(1.0f32.to_bits());
+        let smoothed = AtomicU32::new(1.0f32.to_bits());
+        let mut in_list = buffer_list(&mut input);
+        in_list.mBuffers[0].mDataByteSize = 8;
+        let mut out_list = buffer_list(&mut output);
+        process_audio(&in_list, &mut out_list, &gain_bits, &smoothed, 1.0);
+        assert_eq!(output, [0.5, 0.5, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn gain_changes_smoothly_instead_of_jumping() {
+        let mut input = [1.0; 8];
+        let mut output = [0.0; 8];
+        let gain_bits = AtomicU32::new(0.0f32.to_bits());
+        let smoothed = AtomicU32::new(1.0f32.to_bits());
+        let in_list = buffer_list(&mut input);
+        let mut out_list = buffer_list(&mut output);
+        process_audio(&in_list, &mut out_list, &gain_bits, &smoothed, 0.25);
+        assert!(output[0] < 1.0 && output[0] > 0.5, "first sample should only move part of the way");
+        assert!(output[7] < output[0], "and keep falling toward silence");
+    }
+}

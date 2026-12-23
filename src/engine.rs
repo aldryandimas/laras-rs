@@ -1,0 +1,163 @@
+// The engine: keeps one tap per app that needs it, and nothing for apps at 100%.
+// Reads settings.json (reloads when it changes) and checks running apps twice a second.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime};
+
+use objc2_core_audio::AudioObjectID;
+
+use crate::audio::{default_output_device_uid, describe_processes};
+use crate::settings::{self, Settings};
+use crate::tap::{start_tap, Tap};
+
+const CHECK_EVERY: Duration = Duration::from_millis(500);
+const RETRY_FAILED_TAP_AFTER: Duration = Duration::from_secs(5);
+
+/// "com.ardia.browser" matches itself and its helpers ("com.ardia.browser.helper"),
+/// but not "com.ardia.browser2".
+pub fn bundle_matches_app(app_key: &str, process_bundle_id: &str) -> bool {
+    if app_key.is_empty() {
+        return false; // processes without a bundle id must never match
+    }
+    process_bundle_id == app_key || process_bundle_id.strip_prefix(app_key).is_some_and(|rest| rest.starts_with('.'))
+}
+
+struct RunningTap {
+    tap: Tap,
+    process_ids: Vec<AudioObjectID>,
+}
+
+struct Engine {
+    taps: HashMap<String, RunningTap>,
+    output_uid: Option<String>,
+    retry_after: HashMap<String, Instant>,
+    started_at: Instant,
+}
+
+impl Engine {
+    fn log(&self, message: &str) {
+        println!("[{:>6}s] {message}", self.started_at.elapsed().as_secs());
+    }
+
+    fn sync(&mut self, settings: &Settings) {
+        // Taps are bound to the output device they were created on. If it changed, start over.
+        let output_uid = default_output_device_uid().ok();
+        if output_uid != self.output_uid {
+            if !self.taps.is_empty() {
+                self.log("output device changed, rebuilding taps");
+            }
+            self.taps.clear();
+            self.output_uid = output_uid;
+        }
+
+        let processes = match describe_processes() {
+            Ok(processes) => processes,
+            Err(message) => {
+                self.log(&format!("could not list audio processes: {message}"));
+                return;
+            }
+        };
+
+        // Apps removed from settings lose their tap.
+        let removed: Vec<String> = self.taps.keys().filter(|key| !settings.apps.contains_key(*key)).cloned().collect();
+        for key in removed {
+            self.taps.remove(&key);
+            self.log(&format!("tap off  {key} (removed from settings)"));
+        }
+
+        for (key, app) in &settings.apps {
+            let mut process_ids: Vec<AudioObjectID> = processes
+                .iter()
+                .filter(|process| bundle_matches_app(key, &process.bundle_id))
+                .map(|process| process.object_id)
+                .collect();
+            process_ids.sort();
+
+            if !app.needs_tap() || process_ids.is_empty() {
+                if self.taps.remove(key).is_some() {
+                    self.log(&format!("tap off  {key}"));
+                }
+                continue;
+            }
+
+            if let Some(running) = self.taps.get(key) {
+                // Helpers that quit are harmless. Only a new process needs a new tap.
+                if process_ids.iter().all(|id| running.process_ids.contains(id)) {
+                    running.tap.set_gain(app.gain());
+                    continue;
+                }
+                self.taps.remove(key);
+            }
+
+            if self.retry_after.get(key).is_some_and(|when| Instant::now() < *when) {
+                continue;
+            }
+            match start_tap(&process_ids, app.gain()) {
+                Ok(tap) => {
+                    self.log(&format!("tap on   {key} ({} processes), gain {:.2}", process_ids.len(), app.gain()));
+                    self.retry_after.remove(key);
+                    self.taps.insert(key.clone(), RunningTap { tap, process_ids });
+                }
+                Err(message) => {
+                    self.log(&format!("tap FAILED {key}: {message}"));
+                    self.retry_after.insert(key.clone(), Instant::now() + RETRY_FAILED_TAP_AFTER);
+                }
+            }
+        }
+    }
+}
+
+pub fn run(settings_path: &Path, quit: &AtomicBool) -> Result<(), String> {
+    let mut engine = Engine { taps: HashMap::new(), output_uid: None, retry_after: HashMap::new(), started_at: Instant::now() };
+    let mut settings = settings::load(settings_path)?;
+    let mut settings_modified: Option<SystemTime> = None;
+    engine.log(&format!("running, settings: {}", settings_path.display()));
+
+    while !quit.load(Ordering::SeqCst) {
+        let modified = std::fs::metadata(settings_path).and_then(|meta| meta.modified()).ok();
+        if modified != settings_modified {
+            match settings::load(settings_path) {
+                Ok(loaded) => {
+                    settings = loaded;
+                    engine.retry_after.clear();
+                    engine.log(&format!("settings loaded ({} apps)", settings.apps.len()));
+                }
+                // Keep the old settings: a typo must not turn into "everyone back to 100%".
+                Err(message) => engine.log(&format!("keeping old settings: {message}")),
+            }
+            settings_modified = modified;
+        }
+        engine.sync(&settings);
+        std::thread::sleep(CHECK_EVERY);
+    }
+
+    engine.log("stopping, releasing all taps");
+    Ok(()) // engine drops here, which destroys every tap
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_matches_itself_and_its_helpers() {
+        assert!(bundle_matches_app("com.ardia.browser", "com.ardia.browser"));
+        assert!(bundle_matches_app("com.ardia.browser", "com.ardia.browser.helper"));
+        assert!(bundle_matches_app("com.ardia.browser", "com.ardia.browser.helper.renderer"));
+    }
+
+    #[test]
+    fn app_does_not_match_a_different_app_with_a_similar_name() {
+        assert!(!bundle_matches_app("com.ardia.browser", "com.ardia.browser2"));
+        assert!(!bundle_matches_app("com.ardia.browser", "com.ardia"));
+        assert!(!bundle_matches_app("com.ardia.browser", ""));
+    }
+
+    #[test]
+    fn empty_app_key_matches_nothing() {
+        assert!(!bundle_matches_app("", ""));
+        assert!(!bundle_matches_app("", "com.ardia.browser"));
+    }
+}

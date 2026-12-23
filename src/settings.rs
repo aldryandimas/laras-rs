@@ -1,0 +1,154 @@
+// settings.json: per-app volume, mute and boost. Apps not listed here are never tapped.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+/// Volume within this distance of 100% counts as 100%, so the tap can be released.
+const SNAP_TO_UNITY: f32 = 0.03;
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct AppSettings {
+    pub volume: f32, // 0.0 to 1.0
+    pub muted: bool,
+    pub boost: u8, // 1 or 2
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        AppSettings { volume: 1.0, muted: false, boost: 1 }
+    }
+}
+
+impl AppSettings {
+    /// What the audio gets multiplied by.
+    pub fn gain(&self) -> f32 {
+        if self.muted {
+            return 0.0;
+        }
+        self.volume * self.boost as f32
+    }
+
+    /// A tap is only needed while something changes the app's sound.
+    pub fn needs_tap(&self) -> bool {
+        self.muted || self.volume != 1.0 || self.boost != 1
+    }
+
+    pub fn set_volume(&mut self, volume: f32) {
+        let clamped = volume.clamp(0.0, 1.0);
+        self.volume = if (1.0 - clamped) < SNAP_TO_UNITY { 1.0 } else { clamped };
+    }
+
+    pub fn set_boost(&mut self, boost: u8) -> Result<(), String> {
+        if boost != 1 && boost != 2 {
+            return Err("boost must be 1 or 2".to_string());
+        }
+        self.boost = boost;
+        Ok(())
+    }
+}
+
+#[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
+pub struct Settings {
+    pub apps: BTreeMap<String, AppSettings>,
+}
+
+pub fn default_path() -> Result<PathBuf, String> {
+    let home = std::env::var("HOME").map_err(|_| "HOME is not set".to_string())?;
+    Ok(PathBuf::from(home).join("Library/Application Support/Laras-rs/settings.json"))
+}
+
+/// A missing file means no settings yet. A file that does not parse is an error,
+/// so the engine keeps what it had instead of treating a typo as "reset everything".
+pub fn load(path: &Path) -> Result<Settings, String> {
+    if !path.exists() {
+        return Ok(Settings::default());
+    }
+    let text = fs::read_to_string(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+    serde_json::from_str(&text).map_err(|e| format!("{} is not valid: {e}", path.display()))
+}
+
+/// Writes to a temp file first, then renames, so the engine never reads half a file.
+pub fn save(path: &Path, settings: &Settings) -> Result<(), String> {
+    if let Some(folder) = path.parent() {
+        fs::create_dir_all(folder).map_err(|e| format!("creating {}: {e}", folder.display()))?;
+    }
+    let text = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
+    let temp_path = path.with_extension("json.tmp");
+    fs::write(&temp_path, text).map_err(|e| format!("writing {}: {e}", temp_path.display()))?;
+    fs::rename(&temp_path, path).map_err(|e| format!("renaming settings file: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app(volume: f32, muted: bool, boost: u8) -> AppSettings {
+        AppSettings { volume, muted, boost }
+    }
+
+    #[test]
+    fn untouched_app_needs_no_tap() {
+        assert!(!AppSettings::default().needs_tap());
+    }
+
+    #[test]
+    fn lower_volume_mute_or_boost_need_a_tap() {
+        assert!(app(0.5, false, 1).needs_tap());
+        assert!(app(1.0, true, 1).needs_tap());
+        assert!(app(1.0, false, 2).needs_tap());
+    }
+
+    #[test]
+    fn gain_is_volume_times_boost_and_zero_when_muted() {
+        assert_eq!(app(0.5, false, 1).gain(), 0.5);
+        assert_eq!(app(0.5, false, 2).gain(), 1.0);
+        assert_eq!(app(0.5, true, 2).gain(), 0.0);
+    }
+
+    #[test]
+    fn volume_near_100_percent_snaps_to_100_percent() {
+        let mut settings = AppSettings::default();
+        settings.set_volume(0.98);
+        assert_eq!(settings.volume, 1.0);
+        assert!(!settings.needs_tap());
+        settings.set_volume(0.9);
+        assert_eq!(settings.volume, 0.9);
+    }
+
+    #[test]
+    fn volume_is_clamped_and_boost_is_limited_to_two() {
+        let mut settings = AppSettings::default();
+        settings.set_volume(-1.0);
+        assert_eq!(settings.volume, 0.0);
+        settings.set_volume(5.0);
+        assert_eq!(settings.volume, 1.0);
+        assert!(settings.set_boost(2).is_ok());
+        assert!(settings.set_boost(3).is_err());
+        assert_eq!(settings.boost, 2);
+    }
+
+    #[test]
+    fn settings_survive_a_save_and_load() {
+        let path = std::env::temp_dir().join(format!("laras-test-{}/settings.json", std::process::id()));
+        let mut settings = Settings::default();
+        settings.apps.insert("com.ardia.browser".to_string(), app(0.4, true, 2));
+        save(&path, &settings).unwrap();
+        assert_eq!(load(&path).unwrap(), settings);
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn missing_file_is_empty_settings_but_a_broken_file_is_an_error() {
+        let folder = std::env::temp_dir().join(format!("laras-test-broken-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        assert_eq!(load(&folder.join("nope.json")).unwrap(), Settings::default());
+        let broken = folder.join("broken.json");
+        fs::write(&broken, "{ not json").unwrap();
+        assert!(load(&broken).is_err());
+        fs::remove_dir_all(&folder).unwrap();
+    }
+}

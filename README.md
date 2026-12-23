@@ -4,20 +4,52 @@ Per-app volume mixer for macOS, written in Rust. A port of [FineTune](https://gi
 
 Based on FineTune by Ronit Singh. This port keeps the GPL-3.0 license and the original copyright.
 
-## Phase 1 (this commit): one tap, one app
+## Status
+
+- Phase 1 (one tap from Rust): passed. Volume drops, `kill -9` does not leave the app muted.
+- Phase 2 (volume engine): code done, tests pass. Gate: a full day of use without lost sound.
+- Phase 3 to 5: not started (meeting room: output/mic switching, UI, EQ).
+
+## Use (phase 2)
 
 ```bash
 cargo build --release
-./target/release/laras-rs list                                   # processes that talk to Core Audio
-./target/release/laras-rs tap --bundle com.ardia.browser --volume 0.5
+B=./target/release/laras-rs
+
+$B list                          # processes that talk to Core Audio, find the bundle id here
+$B run                           # the engine, keep it running (Ctrl-C to stop)
+
+# from another terminal; the running engine picks it up within half a second
+$B set com.ardia.browser 0.5     # volume 0.0 to 1.0
+$B mute com.ardia.browser
+$B unmute com.ardia.browser
+$B boost com.ardia.browser 2     # 1 or 2 (a soft limiter prevents clipping)
+$B status
+$B reset com.ardia.browser       # back to normal
 ```
 
-While it runs, type a volume (0.0 to 4.0) and Enter, or `q` to quit.
-On exit it prints how many times the IOProc ran and the loudest input sample, as proof audio flowed.
+Settings live in `~/Library/Application Support/Laras-rs/settings.json`. Helpers of an app
+(`com.ardia.browser.helper`) follow the app's key.
 
-Flow (same as FineTune's `ProcessTapController`): process tap (mutes the app while tapped) -> private
-aggregate device on the default output -> IOProc that multiplies samples by the gain.
-
-Phase 1 passes when the volume drops and a force quit (`kill -9`) does not leave the app muted.
+An app only gets a tap while its sound is changed (volume not 100%, muted, or boosted). Volume within 3% of 100%
+snaps to 100%. Apps that are not in settings are never tapped.
 
 Needs macOS 15.4+ and the audio recording permission for the terminal you run it from.
+
+## Code map
+
+| File | What |
+| --- | --- |
+| `src/tap.rs` | process tap, private aggregate device, IOProc with smoothed gain and limiter (FineTune: ProcessTapController, SoftLimiter) |
+| `src/engine.rs` | one tap per app that needs it, rebuilt when the output device or the app's processes change |
+| `src/settings.rs` | settings.json, gain and `needs_tap` rules |
+| `src/audio.rs` | reading Core Audio properties |
+| `src/limiter.rs` | soft-knee limiter |
+
+`cargo test` covers the gain math, limiter, settings and process matching.
+
+## Known limits (phase 2)
+
+- Output follows the default device only by rebuilding taps. Real switching comes in phase 3.
+- No crash handler like FineTune's CrashGuard. Not needed so far: taps are private and macOS removes them when the process dies.
+- Volume of a TV on HDMI (software volume) is phase 3.
