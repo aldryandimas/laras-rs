@@ -2,6 +2,7 @@
 //
 //   laras-rs app                     menu bar app (also what you get with no arguments)
 //   laras-rs list                    processes that talk to Core Audio (find bundle ids here)
+//   laras-rs devices                 outputs and mics, with the default marked *
 //   laras-rs run                     the engine: taps apps according to settings.json
 //   laras-rs status                  show settings
 //   laras-rs set <bundle> <0-1>      volume, 0.0 to 1.0
@@ -12,11 +13,13 @@
 // set/mute/boost only edit settings.json. A running engine picks the change up within half a second.
 
 mod audio;
+mod devices;
 mod engine;
 mod limiter;
 mod settings;
 mod tap;
 mod ui;
+mod widgets;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,7 +32,7 @@ extern "C" fn handle_signal(_signal: i32) {
     QUIT.store(true, Ordering::SeqCst);
 }
 
-const USAGE: &str = "usage: laras-rs [app] | list | run | status | set <bundle> <0-1> | mute <bundle> | unmute <bundle> | boost <bundle> <1|2> | reset <bundle>";
+const USAGE: &str = "usage: laras-rs [app] | list | devices | run | status | set <bundle> <0-1> | mute <bundle> | unmute <bundle> | boost <bundle> <1|2> | reset <bundle>";
 
 fn describe(app: &AppSettings) -> String {
     format!("volume {:.0}%  boost {}x  {}", app.volume * 100.0, app.boost, if app.muted { "MUTED" } else { "" })
@@ -59,6 +62,20 @@ fn run() -> Result<(), String> {
         Some("list") => {
             for process in audio::describe_processes()? {
                 println!("pid {:>6}  {}", process.pid, process.bundle_id);
+            }
+            Ok(())
+        }
+        Some("devices") => {
+            let default_out = devices::default_output().unwrap_or(0);
+            let default_in = devices::default_input().unwrap_or(0);
+            println!("outputs:");
+            for device in devices::output_devices()? {
+                let volume = devices::volume(device.id).map_or("no volume control".to_string(), |v| format!("{:.0}%", v * 100.0));
+                println!("  {} {:<28} {:?}{}  {volume}", if device.id == default_out { "*" } else { " " }, device.name, device.kind(), if device.is_external() { " external" } else { "" });
+            }
+            println!("mics:");
+            for device in devices::input_devices()? {
+                println!("  {} {:<28}{}", if device.id == default_in { "*" } else { " " }, device.name, if device.is_external() { " external" } else { "" });
             }
             Ok(())
         }

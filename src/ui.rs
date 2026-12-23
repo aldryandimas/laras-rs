@@ -1,28 +1,36 @@
-// Menu bar UI, minimal: an icon, and a popover with one row per app (slider, mute, boost).
-// It only edits settings.json, exactly like the command line. The engine (a background
-// thread) does the audio.
+// Menu bar UI, following the mockup in the plan: OUTPUT, MIC, APPS, Reset all.
+// App volume, mute and boost only edit settings.json (the engine thread does the audio),
+// exactly like the command line. Output device and mic go straight to Core Audio.
 
 use std::cell::{OnceCell, RefCell};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadOnly};
+use objc2::{define_class, msg_send, sel, AllocAnyThread, DefinedClass, MainThreadOnly};
 use objc2_app_kit::*;
-use objc2_foundation::{MainThreadMarker, NSEdgeInsets, NSObject, NSObjectProtocol, NSRectEdge, NSString};
+use objc2_core_audio::AudioObjectID;
+use objc2_foundation::{MainThreadMarker, NSData, NSObject, NSObjectProtocol, NSRectEdge, NSSize, NSString};
 
 use crate::audio::describe_processes;
+use crate::devices::{self, Device, DeviceKind};
 use crate::engine::{self, bundle_matches_app};
 use crate::settings::{self, AppSettings, Settings};
+use crate::widgets::*;
 
 pub static QUIT: AtomicBool = AtomicBool::new(false);
 
+const POPOVER_WIDTH: f64 = 420.0;
+const PADDING: f64 = 16.0;
+const CARD_PADDING: f64 = 12.0;
+const SNAP_FROM: f64 = 97.0; // the mockup: a slider at 97% or more means 100%
+
 struct ControllerIvars {
     settings_path: PathBuf,
-    /// Row index (the control's tag) -> app bundle id.
-    keys: RefCell<Vec<String>>,
+    /// Menu item tag -> mic device id, filled when the mic menu opens.
+    mic_ids: RefCell<Vec<AudioObjectID>>,
     status_item: OnceCell<Retained<NSStatusItem>>,
     popover: OnceCell<Retained<NSPopover>>,
     engine_thread: RefCell<Option<JoinHandle<()>>>,
@@ -43,44 +51,99 @@ define_class!(
             self.toggle();
         }
 
-        #[unsafe(method(volumeChanged:))]
-        fn volume_changed(&self, slider: &NSSlider) {
-            let volume = (slider.doubleValue() / 100.0) as f32;
-            self.edit_app(slider.tag(), |app| app.set_volume(volume));
+        #[unsafe(method(micChosen:))]
+        fn mic_chosen(&self, item: &NSMenuItem) {
+            let chosen = self.ivars().mic_ids.borrow().get(item.tag() as usize).copied();
+            if let Some(id) = chosen {
+                if let Err(message) = devices::set_default_input(id) {
+                    eprintln!("could not change mic: {message}");
+                }
+            }
+            self.refresh_later();
         }
 
-        #[unsafe(method(muteClicked:))]
-        fn mute_clicked(&self, button: &NSButton) {
-            let mut muted = false;
-            self.edit_app(button.tag(), |app| {
-                app.muted = !app.muted;
-                muted = app.muted;
-            });
-            button.setTitle(&NSString::from_str(if muted { "Muted" } else { "Mute" }));
-        }
-
-        #[unsafe(method(boostClicked:))]
-        fn boost_clicked(&self, button: &NSButton) {
-            let mut boost = 1;
-            self.edit_app(button.tag(), |app| {
-                app.boost = if app.boost == 1 { 2 } else { 1 };
-                boost = app.boost;
-            });
-            button.setTitle(&NSString::from_str(&format!("{boost}x")));
-        }
-
-        #[unsafe(method(quitClicked:))]
-        fn quit_clicked(&self, _sender: &AnyObject) {
-            self.quit();
+        #[unsafe(method(refresh))]
+        fn refresh(&self) {
+            if self.ivars().popover.get().is_some_and(|popover| popover.isShown()) {
+                self.show_content();
+            }
         }
     }
 );
+
+// ---------- small helpers ----------
+
+fn fix_width(view: &NSView, width: f64) {
+    view.widthAnchor().constraintEqualToConstant(width).setActive(true);
+}
+
+fn fix_size(view: &NSView, width: f64, height: f64) {
+    fix_width(view, width);
+    view.heightAnchor().constraintEqualToConstant(height).setActive(true);
+}
+
+fn vertical_stack(mtm: MainThreadMarker, spacing: f64) -> Retained<NSStackView> {
+    let stack = NSStackView::new(mtm);
+    stack.setOrientation(NSUserInterfaceLayoutOrientation::Vertical);
+    stack.setAlignment(NSLayoutAttribute::Leading);
+    stack.setSpacing(spacing);
+    stack
+}
+
+fn horizontal_stack(mtm: MainThreadMarker, spacing: f64) -> Retained<NSStackView> {
+    let stack = NSStackView::new(mtm);
+    stack.setOrientation(NSUserInterfaceLayoutOrientation::Horizontal);
+    stack.setAlignment(NSLayoutAttribute::CenterY);
+    stack.setSpacing(spacing);
+    stack
+}
+
+fn section_label(mtm: MainThreadMarker, text: &str) -> Retained<NSTextField> {
+    label(mtm, text, 11.0, true, MUTED_TEXT)
+}
+
+/// Loads settings, changes one app, saves. The engine notices the file change.
+fn edit_app(path: &Path, key: &str, change: impl FnOnce(&mut AppSettings)) {
+    let mut settings = match settings::load(path) {
+        Ok(settings) => settings,
+        Err(message) => {
+            eprintln!("not saving: {message}");
+            return;
+        }
+    };
+    change(settings.apps.entry(key.to_string()).or_default());
+    if let Err(message) = settings::save(path, &settings) {
+        eprintln!("could not save settings: {message}");
+    }
+}
+
+fn menu_bar_icon() -> Option<Retained<NSImage>> {
+    let data = NSData::with_bytes(include_bytes!("../assets/menubar@2x.png"));
+    let image = NSImage::initWithData(NSImage::alloc(), &data)?;
+    image.setSize(NSSize::new(18.0, 18.0)); // the file is 36 px: 18 pt at 2x
+    image.setTemplate(true); // macOS tints it for light, dark and highlighted menu bars
+    Some(image)
+}
+
+fn device_symbol(kind: DeviceKind) -> &'static str {
+    match kind {
+        DeviceKind::Mac => "laptopcomputer",
+        DeviceKind::Tv => "tv",
+        DeviceKind::Speaker => "speaker.wave.2",
+    }
+}
+
+fn percent_text(value: f64) -> String {
+    format!("{value:.0}%")
+}
+
+// ---------- the controller ----------
 
 impl Controller {
     fn new(mtm: MainThreadMarker, settings_path: PathBuf) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(ControllerIvars {
             settings_path,
-            keys: RefCell::new(Vec::new()),
+            mic_ids: RefCell::new(Vec::new()),
             status_item: OnceCell::new(),
             popover: OnceCell::new(),
             engine_thread: RefCell::new(None),
@@ -101,11 +164,7 @@ impl Controller {
     fn install_status_item(&self, mtm: MainThreadMarker) {
         let status_item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
         if let Some(button) = status_item.button(mtm) {
-            let icon = NSImage::imageWithSystemSymbolName_accessibilityDescription(
-                &NSString::from_str("slider.horizontal.3"),
-                Some(&NSString::from_str("Laras")),
-            );
-            match icon {
+            match menu_bar_icon() {
                 Some(icon) => button.setImage(Some(&icon)),
                 None => button.setTitle(&NSString::from_str("Laras")),
             }
@@ -132,20 +191,317 @@ impl Controller {
             popover.close();
             return;
         }
+        self.show_content();
         let mtm = self.mtm();
-        let Some(button) = status_item.button(mtm) else { return };
-
-        let content = self.build_content(mtm);
-        let controller = NSViewController::new(mtm);
-        controller.setView(&content);
-        popover.setContentViewController(Some(&controller));
-        popover.setContentSize(content.fittingSize());
-        popover.showRelativeToRect_ofView_preferredEdge(button.bounds(), &button, NSRectEdge::MinY);
+        if let Some(button) = status_item.button(mtm) {
+            popover.showRelativeToRect_ofView_preferredEdge(button.bounds(), &button, NSRectEdge::MinY);
+        }
         NSApplication::sharedApplication(mtm).activate();
     }
 
+    /// Builds the popover content fresh from the current devices, apps and settings.
+    fn show_content(&self) {
+        let Some(popover) = self.ivars().popover.get() else { return };
+        let mtm = self.mtm();
+        let content = self.build_content(mtm);
+        let view_controller = NSViewController::new(mtm);
+        view_controller.setView(&content);
+        popover.setContentViewController(Some(&view_controller));
+        popover.setContentSize(content.fittingSize());
+    }
+
+    /// Rebuild after the current click has finished (a view must not replace itself mid-click).
+    fn refresh_later(&self) {
+        let nothing: Option<&AnyObject> = None;
+        let _: () = unsafe { msg_send![self, performSelector: sel!(refresh), withObject: nothing, afterDelay: 0.0f64] };
+    }
+
+    fn quit(&self) {
+        QUIT.store(true, Ordering::SeqCst);
+        // Wait for the engine so every tap is released before we exit.
+        if let Some(handle) = self.ivars().engine_thread.borrow_mut().take() {
+            let _ = handle.join();
+        }
+        NSApplication::sharedApplication(self.mtm()).terminate(None);
+    }
+
+    // ----- content -----
+
+    fn build_content(&self, mtm: MainThreadMarker) -> Retained<NSBox> {
+        let settings = settings::load(&self.ivars().settings_path).unwrap_or_default();
+        let inner_width = POPOVER_WIDTH - 2.0 * PADDING;
+
+        let column = vertical_stack(mtm, 8.0);
+        let add = |view: &NSView| {
+            column.addArrangedSubview(view);
+        };
+
+        let title = label(mtm, "Laras", 18.0, true, WHITE);
+        add(&title);
+
+        // OUTPUT
+        let outputs = devices::output_devices().unwrap_or_default();
+        let output_label = section_label(mtm, "OUTPUT");
+        add(&output_label);
+        let output_card = self.build_output_card(mtm, &outputs, inner_width - 2.0 * CARD_PADDING);
+        fix_width(&output_card, inner_width);
+        add(&output_card);
+
+        // MIC: only when some external gear is plugged in
+        let mics = devices::input_devices().unwrap_or_default();
+        if mics.iter().any(Device::is_external) || outputs.iter().any(Device::is_external) {
+            let mic_row = self.build_mic_row(mtm, &mics);
+            fix_width(&mic_row, inner_width);
+            add(&mic_row);
+        }
+
+        // APPS
+        let apps_label = section_label(mtm, "APPS");
+        add(&apps_label);
+        let apps = self.apps_to_show(&settings);
+        if apps.is_empty() {
+            let empty = label(mtm, "No apps are playing audio", 13.0, false, MUTED_TEXT);
+            add(&empty);
+        }
+        for (bundle_id, name, is_playing) in &apps {
+            let app = settings.apps.get(bundle_id).cloned().unwrap_or_default();
+            let card = self.build_app_card(mtm, bundle_id, name, *is_playing, &app, inner_width - 2.0 * CARD_PADDING);
+            fix_width(&card, inner_width);
+            add(&card);
+        }
+
+        // footer
+        let footer = self.build_footer(mtm);
+        fix_width(&footer, inner_width);
+        add(&footer);
+
+        let root = NSBox::new(mtm);
+        root.setBoxType(NSBoxType::Custom);
+        root.setTitlePosition(NSTitlePosition::NoTitle);
+        root.setFillColor(&gray(BLACK));
+        root.setBorderColor(&gray(LINE));
+        root.setBorderWidth(1.0);
+        root.setCornerRadius(14.0);
+        root.setContentViewMargins(NSSize::new(PADDING, PADDING));
+        root.setContentView(Some(&column));
+        fix_width(&root, POPOVER_WIDTH);
+        root
+    }
+
+    fn build_output_card(&self, mtm: MainThreadMarker, outputs: &[Device], width: f64) -> Retained<NSBox> {
+        let stack = vertical_stack(mtm, 6.0);
+        let default_id = devices::default_output().unwrap_or(0);
+
+        // The device list only exists when something external is plugged in.
+        if outputs.iter().any(Device::is_external) {
+            for device in outputs {
+                let row = self.build_device_row(mtm, device, device.id == default_id);
+                fix_width(&row, width);
+                stack.addArrangedSubview(&row);
+            }
+        }
+
+        // Volume of the selected output.
+        let volume_row = horizontal_stack(mtm, 8.0);
+        match devices::volume(default_id) {
+            Some(volume) => {
+                let percent = label(mtm, &percent_text(volume as f64 * 100.0), 12.0, false, MUTED_TEXT);
+                fix_width(&percent, 40.0);
+                percent.setAlignment(NSTextAlignment::Right);
+                let percent_for_slider = percent.clone();
+                let slider = FlatSlider::new(mtm, volume as f64 * 100.0, false, move |raw| {
+                    let shown = if raw >= SNAP_FROM { 100.0 } else { raw };
+                    let _ = devices::set_volume(default_id, (shown / 100.0) as f32);
+                    percent_for_slider.setStringValue(&NSString::from_str(&percent_text(shown)));
+                    shown
+                });
+                volume_row.addArrangedSubview(&slider);
+                volume_row.addArrangedSubview(&percent);
+                slider.heightAnchor().constraintEqualToConstant(24.0).setActive(true);
+            }
+            None => {
+                let note = label(mtm, "This output has no volume control", 12.0, false, MUTED_TEXT);
+                volume_row.addArrangedSubview(&note);
+            }
+        }
+        fix_width(&volume_row, width);
+        stack.addArrangedSubview(&volume_row);
+        card(mtm, &stack)
+    }
+
+    fn build_device_row(&self, mtm: MainThreadMarker, device: &Device, selected: bool) -> Retained<ClickStack> {
+        let id = device.id;
+        let controller: Retained<Controller> = unsafe { Retained::retain(self as *const Controller as *mut Controller) }.unwrap();
+        let row = ClickStack::new(mtm, move || {
+            if let Err(message) = devices::set_default_output(id) {
+                eprintln!("could not change output: {message}");
+            }
+            controller.refresh_later();
+        });
+        row.setOrientation(NSUserInterfaceLayoutOrientation::Horizontal);
+        row.setAlignment(NSLayoutAttribute::CenterY);
+        row.setSpacing(10.0);
+
+        // Round icon: white when selected, #262626 otherwise.
+        let circle = NSBox::new(mtm);
+        circle.setBoxType(NSBoxType::Custom);
+        circle.setTitlePosition(NSTitlePosition::NoTitle);
+        circle.setBorderWidth(0.0);
+        circle.setCornerRadius(15.0);
+        circle.setFillColor(&gray(if selected { WHITE } else { LINE }));
+        circle.setContentViewMargins(NSSize::new(0.0, 0.0));
+        let symbol = NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(device_symbol(device.kind())), None);
+        if let Some(symbol) = symbol {
+            let icon = NSImageView::imageViewWithImage(&symbol, mtm);
+            icon.setContentTintColor(Some(&gray(if selected { BLACK } else { WHITE })));
+            circle.setContentView(Some(&icon));
+        }
+        fix_size(&circle, 30.0, 30.0);
+
+        let name = label(mtm, &device.name, 14.0, selected, WHITE);
+        let check = label(mtm, if selected { "✓" } else { "" }, 14.0, false, WHITE);
+        // Icon and name on the left, the check mark pinned to the right edge.
+        row.addView_inGravity(&circle, NSStackViewGravity::Leading);
+        row.addView_inGravity(&name, NSStackViewGravity::Leading);
+        row.addView_inGravity(&check, NSStackViewGravity::Trailing);
+        row
+    }
+
+    fn build_mic_row(&self, mtm: MainThreadMarker, mics: &[Device]) -> Retained<NSStackView> {
+        let row = horizontal_stack(mtm, 8.0);
+        let title = section_label(mtm, "MIC");
+        row.addView_inGravity(&title, NSStackViewGravity::Leading);
+
+        let default_id = devices::default_input().unwrap_or(0);
+        let current = mics.iter().find(|mic| mic.id == default_id).map_or("None", |mic| mic.name.as_str());
+        let controller: Retained<Controller> = unsafe { Retained::retain(self as *const Controller as *mut Controller) }.unwrap();
+        let mics_for_menu: Vec<Device> = mics.to_vec();
+        let button = FlatButton::new(mtm, &format!("{current} ▾"), false, move || {
+            controller.show_mic_menu(&mics_for_menu, default_id);
+            (false, format!("{} ▾", mics_for_menu.iter().find(|mic| mic.id == default_id).map_or("None", |mic| mic.name.as_str())))
+        });
+        row.addView_inGravity(&button, NSStackViewGravity::Trailing);
+        row
+    }
+
+    fn show_mic_menu(&self, mics: &[Device], default_id: AudioObjectID) {
+        let mtm = self.mtm();
+        let menu = NSMenu::new(mtm);
+        *self.ivars().mic_ids.borrow_mut() = mics.iter().map(|mic| mic.id).collect();
+        let target: &AnyObject = self;
+        for (index, mic) in mics.iter().enumerate() {
+            let item = unsafe {
+                NSMenuItem::initWithTitle_action_keyEquivalent(
+                    NSMenuItem::alloc(mtm),
+                    &NSString::from_str(&mic.name),
+                    Some(sel!(micChosen:)),
+                    &NSString::from_str(""),
+                )
+            };
+            item.setTag(index as isize);
+            unsafe { item.setTarget(Some(target)) };
+            if mic.id == default_id {
+                item.setState(NSControlStateValueOn);
+            }
+            menu.addItem(&item);
+        }
+        let application = NSApplication::sharedApplication(mtm);
+        if let Some(event) = application.currentEvent() {
+            if let Some(view) = event.window(mtm).and_then(|window| window.contentView()) {
+                NSMenu::popUpContextMenu_withEvent_forView(&menu, &event, &view);
+            }
+        }
+    }
+
+    fn build_app_card(&self, mtm: MainThreadMarker, key: &str, name: &str, is_playing: bool, app: &AppSettings, width: f64) -> Retained<NSBox> {
+        let path = self.ivars().settings_path.clone();
+        let stack = vertical_stack(mtm, 6.0);
+
+        // slider row first, because the mute button dims the slider
+        let percent = label(mtm, &percent_text(app.volume as f64 * 100.0), 12.0, false, MUTED_TEXT);
+        fix_width(&percent, 40.0);
+        percent.setAlignment(NSTextAlignment::Right);
+
+        let slider = {
+            let (path, key, percent) = (path.clone(), key.to_string(), percent.clone());
+            FlatSlider::new(mtm, app.volume as f64 * 100.0, app.muted, move |raw| {
+                let shown = if raw >= SNAP_FROM { 100.0 } else { raw };
+                edit_app(&path, &key, |app| app.set_volume((shown / 100.0) as f32));
+                percent.setStringValue(&NSString::from_str(&percent_text(shown)));
+                shown
+            })
+        };
+        slider.heightAnchor().constraintEqualToConstant(24.0).setActive(true);
+
+        let boost = {
+            let (path, key) = (path.clone(), key.to_string());
+            FlatButton::new(mtm, &format!("{}x", app.boost), app.boost > 1, move || {
+                let mut boost = 1;
+                edit_app(&path, &key, |app| {
+                    app.boost = if app.boost == 1 { 2 } else { 1 };
+                    boost = app.boost;
+                });
+                (boost > 1, format!("{boost}x"))
+            })
+        };
+        let mute = {
+            let (path, key, slider) = (path.clone(), key.to_string(), slider.clone());
+            FlatButton::new(mtm, "Mute", app.muted, move || {
+                let mut muted = false;
+                edit_app(&path, &key, |app| {
+                    app.muted = !app.muted;
+                    muted = app.muted;
+                });
+                slider.set_dimmed(muted);
+                (muted, "Mute".to_string())
+            })
+        };
+
+        let who = vertical_stack(mtm, 1.0);
+        who.addArrangedSubview(&label(mtm, name, 14.0, true, WHITE));
+        who.addArrangedSubview(&label(mtm, if is_playing { "Playing" } else { "Silent" }, 12.0, false, MUTED_TEXT));
+
+        let header = horizontal_stack(mtm, 8.0);
+        header.addView_inGravity(&who, NSStackViewGravity::Leading);
+        header.addView_inGravity(&boost, NSStackViewGravity::Trailing);
+        header.addView_inGravity(&mute, NSStackViewGravity::Trailing);
+        fix_width(&header, width);
+        stack.addArrangedSubview(&header);
+
+        let slider_row = horizontal_stack(mtm, 8.0);
+        slider_row.addArrangedSubview(&slider);
+        slider_row.addArrangedSubview(&percent);
+        fix_width(&slider_row, width);
+        stack.addArrangedSubview(&slider_row);
+
+        card(mtm, &stack)
+    }
+
+    fn build_footer(&self, mtm: MainThreadMarker) -> Retained<NSStackView> {
+        let path = self.ivars().settings_path.clone();
+        let controller: Retained<Controller> = unsafe { Retained::retain(self as *const Controller as *mut Controller) }.unwrap();
+        let reset = {
+            let controller = controller.clone();
+            FlatButton::new(mtm, "Reset all", false, move || {
+                if let Err(message) = settings::save(&path, &Settings::default()) {
+                    eprintln!("could not reset: {message}");
+                }
+                controller.refresh_later();
+                (false, "Reset all".to_string())
+            })
+        };
+        let quit = FlatButton::new(mtm, "Quit", false, move || {
+            controller.quit();
+            (false, "Quit".to_string())
+        });
+        let footer = horizontal_stack(mtm, 8.0);
+        footer.addView_inGravity(&reset, NSStackViewGravity::Leading);
+        footer.addView_inGravity(&quit, NSStackViewGravity::Trailing);
+        footer
+    }
+
     /// Apps to show: windowed apps that are playing sound, plus any app that has settings.
-    fn apps_to_show(&self, settings: &Settings) -> Vec<(String, String)> {
+    fn apps_to_show(&self, settings: &Settings) -> Vec<(String, String, bool)> {
         let playing_bundles: Vec<String> = describe_processes()
             .unwrap_or_default()
             .into_iter()
@@ -164,120 +520,11 @@ impl Controller {
             let bundle_id = bundle_id.to_string();
             let is_playing = playing_bundles.iter().any(|playing| bundle_matches_app(&bundle_id, playing));
             if is_playing || settings.apps.contains_key(&bundle_id) {
-                apps.push((bundle_id, name.to_string()));
+                apps.push((bundle_id, name.to_string(), is_playing));
             }
         }
-        apps.sort_by_key(|(_, name)| name.to_lowercase());
+        apps.sort_by_key(|(_, name, _)| name.to_lowercase());
         apps
-    }
-
-    fn build_content(&self, mtm: MainThreadMarker) -> Retained<NSStackView> {
-        let settings = settings::load(&self.ivars().settings_path).unwrap_or_default();
-        let apps = self.apps_to_show(&settings);
-        *self.ivars().keys.borrow_mut() = apps.iter().map(|(bundle_id, _)| bundle_id.clone()).collect();
-
-        let column = NSStackView::new(mtm);
-        column.setOrientation(NSUserInterfaceLayoutOrientation::Vertical);
-        column.setAlignment(NSLayoutAttribute::Leading);
-        column.setSpacing(10.0);
-        column.setEdgeInsets(NSEdgeInsets { top: 14.0, left: 14.0, bottom: 14.0, right: 14.0 });
-
-        let title = NSTextField::labelWithString(&NSString::from_str("Laras"), mtm);
-        title.setFont(Some(&NSFont::boldSystemFontOfSize(13.0)));
-        column.addArrangedSubview(&title);
-
-        if apps.is_empty() {
-            let empty = NSTextField::labelWithString(&NSString::from_str("No apps are playing audio"), mtm);
-            empty.setTextColor(Some(&NSColor::secondaryLabelColor()));
-            column.addArrangedSubview(&empty);
-        }
-        for (index, (bundle_id, name)) in apps.iter().enumerate() {
-            let app = settings.apps.get(bundle_id).cloned().unwrap_or_default();
-            column.addArrangedSubview(&self.build_row(mtm, index, name, &app));
-        }
-
-        let quit = unsafe {
-            let target: &AnyObject = self;
-            NSButton::buttonWithTitle_target_action(&NSString::from_str("Quit Laras"), Some(target), Some(sel!(quitClicked:)), mtm)
-        };
-        column.addArrangedSubview(&quit);
-        column
-    }
-
-    fn build_row(&self, mtm: MainThreadMarker, index: usize, name: &str, app: &AppSettings) -> Retained<NSStackView> {
-        let target: &AnyObject = self;
-        let row = NSStackView::new(mtm);
-        row.setOrientation(NSUserInterfaceLayoutOrientation::Horizontal);
-        row.setSpacing(8.0);
-
-        let label = NSTextField::labelWithString(&NSString::from_str(name), mtm);
-        label.widthAnchor().constraintEqualToConstant(130.0).setActive(true);
-
-        let slider = unsafe {
-            NSSlider::sliderWithValue_minValue_maxValue_target_action(
-                (app.volume * 100.0) as f64,
-                0.0,
-                100.0,
-                Some(target),
-                Some(sel!(volumeChanged:)),
-                mtm,
-            )
-        };
-        slider.setTag(index as isize);
-        slider.setContinuous(true);
-        slider.widthAnchor().constraintEqualToConstant(140.0).setActive(true);
-
-        let mute = unsafe {
-            NSButton::buttonWithTitle_target_action(
-                &NSString::from_str(if app.muted { "Muted" } else { "Mute" }),
-                Some(target),
-                Some(sel!(muteClicked:)),
-                mtm,
-            )
-        };
-        mute.setTag(index as isize);
-
-        let boost = unsafe {
-            NSButton::buttonWithTitle_target_action(
-                &NSString::from_str(&format!("{}x", app.boost)),
-                Some(target),
-                Some(sel!(boostClicked:)),
-                mtm,
-            )
-        };
-        boost.setTag(index as isize);
-
-        row.addArrangedSubview(&label);
-        row.addArrangedSubview(&slider);
-        row.addArrangedSubview(&mute);
-        row.addArrangedSubview(&boost);
-        row
-    }
-
-    /// Loads settings, changes one app, saves. The engine notices the file change.
-    fn edit_app(&self, tag: isize, change: impl FnOnce(&mut AppSettings)) {
-        let Some(key) = self.ivars().keys.borrow().get(tag as usize).cloned() else { return };
-        let path = &self.ivars().settings_path;
-        let mut settings = match settings::load(path) {
-            Ok(settings) => settings,
-            Err(message) => {
-                eprintln!("not saving: {message}");
-                return;
-            }
-        };
-        change(settings.apps.entry(key).or_default());
-        if let Err(message) = settings::save(path, &settings) {
-            eprintln!("could not save settings: {message}");
-        }
-    }
-
-    fn quit(&self) {
-        QUIT.store(true, Ordering::SeqCst);
-        // Wait for the engine so every tap is released before we exit.
-        if let Some(handle) = self.ivars().engine_thread.borrow_mut().take() {
-            let _ = handle.join();
-        }
-        NSApplication::sharedApplication(self.mtm()).terminate(None);
     }
 }
 
@@ -289,6 +536,14 @@ pub fn run_app(settings_path: PathBuf) -> Result<(), String> {
     let controller = Controller::new(mtm, settings_path);
     controller.install_status_item(mtm);
     controller.start_engine();
+    // Debug aid: open the popover right away, so it can be screenshotted without clicking.
+    if std::env::var("LARAS_SHOW_POPOVER").is_ok() {
+        if let Some(popover) = controller.ivars().popover.get() {
+            popover.setBehavior(NSPopoverBehavior::ApplicationDefined); // stays open when another app is active
+        }
+        let nothing: Option<&AnyObject> = None;
+        let _: () = unsafe { msg_send![&*controller, performSelector: sel!(togglePopover:), withObject: nothing, afterDelay: 0.8f64] };
+    }
     app.run();
     Ok(())
 }

@@ -10,7 +10,7 @@ Based on FineTune by Ronit Singh. This port keeps the GPL-3.0 license and the or
 - Phase 2 (volume engine): code done, tests pass. Gate: a full day of use without lost sound.
 - Phase 3 to 5: not started (meeting room: output/mic switching, UI, EQ).
 
-## Menu bar app (minimal UI)
+## Menu bar app
 
 ```bash
 ./scripts/bundle.sh                 # builds and signs target/Laras-rs.app
@@ -20,6 +20,17 @@ open target/Laras-rs.app            # icon appears in the menu bar
 Click the icon: one row per app that is playing sound (or has settings), with a slider, Mute and a 1x/2x boost
 button. It edits `settings.json`; the engine runs in a background thread of the same app. The first start asks for
 audio recording permission. Styling, hotkeys, F11/F12 and login item are still phase 4.
+
+The look follows the mockup in the plan: OUTPUT (device list only when external gear exists, plus volume),
+MIC (same rule), APPS cards with 1x/2x boost and Mute, Reset all. Widgets are drawn by hand in `src/widgets.rs`.
+EQ is phase 5. Settings (hotkeys, login item) are not there yet.
+
+Icon: five bars in a symmetric arch. "Laras" is a gamelan tuning, "selaras" means in harmony; the bars read as an
+audio level and as a row of gamelan keys. Regenerate with `swift scripts/make-icon.swift` and
+`iconutil -c icns assets/AppIcon.iconset -o assets/AppIcon.icns`.
+
+Debug aid: `open --env LARAS_SHOW_POPOVER=1 target/Laras-rs.app` opens the popover at start and keeps it open,
+so it can be screenshotted (`screencapture -l <window id>`).
 
 ## Use from the command line (phase 2)
 
@@ -54,7 +65,9 @@ Needs macOS 15.4+ and the audio recording permission for the terminal you run it
 | `src/tap.rs` | process tap, private aggregate device, IOProc with smoothed gain and limiter (FineTune: ProcessTapController, SoftLimiter) |
 | `src/engine.rs` | one tap per app that needs it, rebuilt when the output device or the app's processes change |
 | `src/settings.rs` | settings.json, gain and `needs_tap` rules |
-| `src/ui.rs` | minimal menu bar popover (AppKit via objc2) |
+| `src/ui.rs` | menu bar popover (AppKit via objc2) |
+| `src/widgets.rs` | hand-drawn flat button, slider, clickable row |
+| `src/devices.rs` | output and mic devices, default device, output volume |
 | `src/audio.rs` | reading Core Audio properties |
 | `src/limiter.rs` | soft-knee limiter |
 

@@ -7,11 +7,80 @@ use objc2_core_audio::*;
 use objc2_core_foundation::{CFRetained, CFString};
 
 fn property_address(selector: u32) -> AudioObjectPropertyAddress {
-    AudioObjectPropertyAddress {
-        mSelector: selector,
-        mScope: kAudioObjectPropertyScopeGlobal,
-        mElement: kAudioObjectPropertyElementMain,
+    scoped_address(selector, kAudioObjectPropertyScopeGlobal)
+}
+
+pub fn scoped_address(selector: u32, scope: u32) -> AudioObjectPropertyAddress {
+    AudioObjectPropertyAddress { mSelector: selector, mScope: scope, mElement: kAudioObjectPropertyElementMain }
+}
+
+/// Reads a fixed-size property that lives in the input or output scope (e.g. volume).
+pub fn read_scoped_property<T: Copy + Default>(object: AudioObjectID, selector: u32, scope: u32) -> Result<T, String> {
+    let mut address = scoped_address(selector, scope);
+    let mut value = T::default();
+    let mut size = std::mem::size_of::<T>() as u32;
+    let status = unsafe {
+        AudioObjectGetPropertyData(object, NonNull::from(&mut address), 0, std::ptr::null(), NonNull::from(&mut size), NonNull::from(&mut value).cast())
+    };
+    if status != 0 {
+        return Err(format!("reading property {selector:#x} failed: OSStatus {status}"));
     }
+    Ok(value)
+}
+
+/// Writes a fixed-size property (default device, volume).
+pub fn write_property<T: Copy>(object: AudioObjectID, selector: u32, scope: u32, value: T) -> Result<(), String> {
+    let mut address = scoped_address(selector, scope);
+    let status = unsafe {
+        AudioObjectSetPropertyData(
+            object,
+            NonNull::from(&mut address),
+            0,
+            std::ptr::null(),
+            std::mem::size_of::<T>() as u32,
+            NonNull::from(&value).cast(),
+        )
+    };
+    if status != 0 {
+        return Err(format!("writing property {selector:#x} failed: OSStatus {status}"));
+    }
+    Ok(())
+}
+
+/// Size in bytes of a property, 0 if the object does not have it.
+pub fn property_size(object: AudioObjectID, selector: u32, scope: u32) -> u32 {
+    let mut address = scoped_address(selector, scope);
+    let mut size: u32 = 0;
+    let status = unsafe {
+        AudioObjectGetPropertyDataSize(object, NonNull::from(&mut address), 0, std::ptr::null(), NonNull::from(&mut size))
+    };
+    if status != 0 { 0 } else { size }
+}
+
+/// Reads an array of AudioObjectIDs (device list).
+pub fn read_object_list(object: AudioObjectID, selector: u32) -> Result<Vec<AudioObjectID>, String> {
+    let size = property_size(object, selector, kAudioObjectPropertyScopeGlobal);
+    let count = size as usize / std::mem::size_of::<AudioObjectID>();
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let mut items = vec![0 as AudioObjectID; count];
+    let mut address = property_address(selector);
+    let mut size = size;
+    let status = unsafe {
+        AudioObjectGetPropertyData(
+            object,
+            NonNull::from(&mut address),
+            0,
+            std::ptr::null(),
+            NonNull::from(&mut size),
+            NonNull::new(items.as_mut_ptr() as *mut c_void).unwrap(),
+        )
+    };
+    if status != 0 {
+        return Err(format!("reading list {selector:#x} failed: OSStatus {status}"));
+    }
+    Ok(items)
 }
 
 /// Reads a fixed-size property (u32, i32, f64, AudioObjectID...) from an audio object.
