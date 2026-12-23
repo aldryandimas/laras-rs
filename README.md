@@ -64,6 +64,9 @@ and drag the app to `/Applications`. The app is not notarized, so the first time
 - A 10-band EQ (31 Hz to 16 kHz, ±12 dB) with FineTune's 20 presets. The EQ button lights up when the EQ is not flat.
 
 **Devices**
+- **A different output for each app, or several at once.** The Out button on an app card opens a panel with Single
+  (one device, or System Audio to follow the default) and Multi (tick any devices, the app plays on all of them). The
+  button shows how many ("Out 2"). If a chosen device is unplugged the app goes back to the default output.
 - Switch the output and the mic from the popover. The list only shows up when external gear is plugged in.
 - Device priority: the device you pick last goes to the top. Plug something in or pull it out and Laras switches to the
   top device that is present. You can reorder the list in Settings.
@@ -77,8 +80,7 @@ and drag the app to `/Applications`. The app is not notarized, so the first time
 - Launch at login.
 - Fixes for FineTune's macOS 27 bugs: #491, #501, #483, #512 and #493.
 
-Not ported from FineTune: AutoEQ, loudness, DDC, a different output per app, multi-device output, the VU meter and
-the in-app updater (use `brew upgrade`).
+Not ported from FineTune: AutoEQ, loudness, DDC, the VU meter and the in-app updater (use `brew upgrade`).
 
 ## First start
 
@@ -98,7 +100,10 @@ device, mic and device volume go straight to Core Audio.
   app is back at 100%.
 - A volume within 3% of 100% snaps to 100%.
 - Per tap the order is EQ, then gain (smoothed over 30 ms), then the soft limiter.
-- Apps that are on a call are left alone, and so are apps that play to another device than the default output.
+- Apps that are on a call are left alone, and so are apps that play to another device than the default output
+  (unless you sent them to chosen devices yourself).
+- An app sent to several devices gets one aggregate device with all of them. The first device is the clock, the others
+  are drift-compensated, and the EQ and gain run once for all.
 - Devices are polled every 500 ms.
 
 ## Command line
@@ -120,6 +125,7 @@ $B mute com.ardia.browser
 $B unmute com.ardia.browser
 $B boost com.ardia.browser 2     # 1 or 2
 $B eq com.ardia.browser flat     # or 10 dB values, 31 Hz to 16 kHz
+$B route com.ardia.browser multi <uid> <uid>   # or: single <uid>, default (uids are in `devices`)
 $B status
 $B reset com.ardia.browser       # back to normal
 ```
