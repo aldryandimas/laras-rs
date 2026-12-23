@@ -12,7 +12,7 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::AllocAnyThread;
 use objc2_core_audio::*;
-use objc2_core_audio_types::{AudioBufferList, AudioTimeStamp};
+use objc2_core_audio_types::{AudioBuffer, AudioBufferList, AudioTimeStamp};
 use objc2_core_foundation::CFDictionary;
 use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSString, NSUUID};
 
@@ -122,6 +122,45 @@ fn aggregate_description(output_uids: &[String], tap_uuid: &str) -> Retained<NSD
     )
 }
 
+/// The aggregate lists the input streams of its output devices first (a USB headset or BlackHole has a mic side),
+/// and the tap last: one interleaved stereo buffer, or two mono ones.
+fn tap_buffers(buffers: &[AudioBuffer]) -> &[AudioBuffer] {
+    let Some(last) = buffers.last() else {
+        return buffers;
+    };
+    let tap_buffer_count = if last.mNumberChannels == 1 { 2 } else { 1 };
+    &buffers[buffers.len().saturating_sub(tap_buffer_count)..]
+}
+
+/// Fills `destination` with the frames of `source`. A mono device gets the left and right mixed, a device with more
+/// channels than the source gets silence on the extra ones, and what the source does not cover is silence.
+fn copy_frames(source: &AudioBuffer, destination: &mut AudioBuffer) {
+    let source_channels = (source.mNumberChannels as usize).max(1);
+    let destination_channels = (destination.mNumberChannels as usize).max(1);
+    let source_frames = source.mDataByteSize as usize / 4 / source_channels;
+    let destination_frames = destination.mDataByteSize as usize / 4 / destination_channels;
+    let source_data = source.mData as *const f32;
+    let destination_data = destination.mData as *mut f32;
+    if source_data.is_null() || destination_data.is_null() {
+        return;
+    }
+
+    for frame in 0..destination_frames {
+        for channel in 0..destination_channels {
+            let mut sample = 0.0;
+            if frame < source_frames {
+                if destination_channels == 1 {
+                    let frame_samples = unsafe { std::slice::from_raw_parts(source_data.add(frame * source_channels), source_channels) };
+                    sample = frame_samples.iter().sum::<f32>() / source_channels as f32;
+                } else if channel < source_channels {
+                    sample = unsafe { *source_data.add(frame * source_channels + channel) };
+                }
+            }
+            unsafe { *destination_data.add(frame * destination_channels + channel) = sample };
+        }
+    }
+}
+
 /// Copies tapped audio to the output: EQ, then the gain, then the limiter.
 /// With several output devices the aggregate has more output buffers than input buffers. The extra ones get a copy
 /// of the finished sound, so the EQ and the gain run once and every device plays exactly the same.
@@ -139,7 +178,8 @@ pub fn process_audio(
     let start_gain = f32::from_bits(smoothed.load(Ordering::Relaxed));
     let mut end_gain = start_gain;
 
-    let input_buffers = unsafe { std::slice::from_raw_parts(input.mBuffers.as_ptr(), input.mNumberBuffers as usize) };
+    let all_input_buffers = unsafe { std::slice::from_raw_parts(input.mBuffers.as_ptr(), input.mNumberBuffers as usize) };
+    let input_buffers = tap_buffers(all_input_buffers);
     let output_buffers = unsafe { std::slice::from_raw_parts_mut(output.mBuffers.as_mut_ptr(), output.mNumberBuffers as usize) };
 
     for (index, out) in output_buffers.iter_mut().enumerate() {
@@ -174,22 +214,14 @@ pub fn process_audio(
     }
     smoothed.store(end_gain.to_bits(), Ordering::Relaxed);
 
-    // ponytail: assumes every device lays its buffers out like the first one (all interleaved, or all one per channel).
+    // ponytail: the first output device gets the sound as the tap has it (stereo), so it should be a stereo device.
+    // The EQ runs once into it; every other device gets a copy.
+    if input_buffers.is_empty() {
+        return;
+    }
     for index in input_buffers.len()..output_buffers.len() {
-        if input_buffers.is_empty() {
-            break; // nothing to copy from, those buffers were already silenced
-        }
         let (finished, extra) = output_buffers.split_at_mut(index);
-        let source = &finished[index % input_buffers.len()];
-        let copy = &mut extra[0];
-        if source.mData.is_null() || copy.mData.is_null() {
-            continue;
-        }
-        let bytes = (source.mDataByteSize as usize).min(copy.mDataByteSize as usize);
-        unsafe {
-            std::ptr::copy_nonoverlapping(source.mData as *const u8, copy.mData as *mut u8, bytes);
-            std::ptr::write_bytes((copy.mData as *mut u8).add(bytes), 0, copy.mDataByteSize as usize - bytes);
-        }
+        copy_frames(&finished[index % input_buffers.len()], &mut extra[0]);
     }
 }
 
@@ -262,7 +294,6 @@ pub fn start_tap(process_ids: &[AudioObjectID], output_uids: &[String], initial_
 #[cfg(test)]
 mod tests {
     use super::*;
-    use objc2_core_audio_types::AudioBuffer;
 
     /// One interleaved buffer over `samples`.
     fn buffer_list(samples: &mut [f32]) -> AudioBufferList {
@@ -301,6 +332,13 @@ mod tests {
     struct TwoBufferList {
         count: u32,
         buffers: [AudioBuffer; 2],
+    }
+
+    /// The same for any number of buffers.
+    #[repr(C)]
+    struct BufferList<const N: usize> {
+        count: u32,
+        buffers: [AudioBuffer; N],
     }
 
     #[test]
@@ -353,22 +391,57 @@ mod tests {
         let mut short_device = [9.0f32; 2];
         let mut long_device = [9.0f32; 6];
         let list = |samples: &mut [f32]| AudioBuffer { mNumberChannels: 2, mDataByteSize: (samples.len() * 4) as u32, mData: samples.as_mut_ptr() as *mut std::ffi::c_void };
-        #[repr(C)]
-        struct ThreeBufferList {
-            count: u32,
-            buffers: [AudioBuffer; 3],
-        }
         let input = TwoBufferList { count: 1, buffers: [list(&mut tap_audio), list(&mut [0.0; 4])] };
-        let mut output = ThreeBufferList { count: 3, buffers: [list(&mut first_device), list(&mut short_device), list(&mut long_device)] };
+        let mut output = BufferList { count: 3, buffers: [list(&mut first_device), list(&mut short_device), list(&mut long_device)] };
 
         let gain_bits = AtomicU32::new(1.0f32.to_bits());
         let smoothed = AtomicU32::new(1.0f32.to_bits());
         let input_list = unsafe { &*(&input as *const TwoBufferList as *const AudioBufferList) };
-        let output_list = unsafe { &mut *(&mut output as *mut ThreeBufferList as *mut AudioBufferList) };
+        let output_list = unsafe { &mut *(&mut output as *mut BufferList<3> as *mut AudioBufferList) };
         process_audio(input_list, output_list, &gain_bits, &smoothed, 1.0, &mut flat_equalizer());
 
         assert_eq!(short_device, [0.5, 0.5]);
         assert_eq!(long_device, [0.5, 0.5, 0.5, 0.5, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn the_tap_is_the_last_input_buffer_after_the_input_streams_of_the_devices() {
+        // As seen with BlackHole (stereo) and Teams Audio (mono) as output devices: their mic sides come first.
+        let mut blackhole_mic = [0.0f32; 4];
+        let mut teams_mic = [0.0f32; 2];
+        let mut tap_audio = [0.5f32, 0.1, 0.5, 0.1]; // two frames, left 0.5 and right 0.1
+        let mut blackhole_out = [9.0f32; 4];
+        let mut teams_out = [9.0f32; 2];
+        let buffer = |samples: &mut [f32], channels: u32| AudioBuffer { mNumberChannels: channels, mDataByteSize: (samples.len() * 4) as u32, mData: samples.as_mut_ptr() as *mut std::ffi::c_void };
+        let input = BufferList { count: 3, buffers: [buffer(&mut blackhole_mic, 2), buffer(&mut teams_mic, 1), buffer(&mut tap_audio, 2)] };
+        let mut output = BufferList { count: 2, buffers: [buffer(&mut blackhole_out, 2), buffer(&mut teams_out, 1)] };
+
+        let gain_bits = AtomicU32::new(1.0f32.to_bits());
+        let smoothed = AtomicU32::new(1.0f32.to_bits());
+        let input_list = unsafe { &*(&input as *const BufferList<3> as *const AudioBufferList) };
+        let output_list = unsafe { &mut *(&mut output as *mut BufferList<2> as *mut AudioBufferList) };
+        process_audio(input_list, output_list, &gain_bits, &smoothed, 1.0, &mut flat_equalizer());
+
+        assert_eq!(blackhole_out, [0.5, 0.1, 0.5, 0.1]);
+        assert_eq!(teams_out, [0.3, 0.3]); // the mono device hears left and right mixed
+    }
+
+    #[test]
+    fn a_device_with_more_channels_gets_silence_on_the_extra_ones() {
+        let mut tap_audio = [0.5f32, 0.25];
+        let mut first_device = [9.0f32; 2];
+        let mut surround = [9.0f32; 8]; // two frames of four channels
+        let buffer = |samples: &mut [f32], channels: u32| AudioBuffer { mNumberChannels: channels, mDataByteSize: (samples.len() * 4) as u32, mData: samples.as_mut_ptr() as *mut std::ffi::c_void };
+        let input = BufferList { count: 1, buffers: [buffer(&mut tap_audio, 2)] };
+        let mut output = BufferList { count: 2, buffers: [buffer(&mut first_device, 2), buffer(&mut surround, 4)] };
+
+        let gain_bits = AtomicU32::new(1.0f32.to_bits());
+        let smoothed = AtomicU32::new(1.0f32.to_bits());
+        let input_list = unsafe { &*(&input as *const BufferList<1> as *const AudioBufferList) };
+        let output_list = unsafe { &mut *(&mut output as *mut BufferList<2> as *mut AudioBufferList) };
+        process_audio(input_list, output_list, &gain_bits, &smoothed, 1.0, &mut flat_equalizer());
+
+        assert_eq!(surround, [0.5, 0.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
     }
 
     #[test]
