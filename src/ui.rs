@@ -2,7 +2,8 @@
 // App volume, mute and boost only edit settings.json (the engine thread does the audio),
 // exactly like the command line. Output device and mic go straight to Core Audio.
 
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
@@ -29,6 +30,8 @@ const POPOVER_WIDTH: f64 = 420.0;
 const SETTINGS_WIDTH: f64 = 440.0;
 const PADDING: f64 = 16.0;
 const CARD_PADDING: f64 = 12.0;
+/// How often the open popover checks whether devices or apps changed.
+const WATCH_EVERY: f64 = 1.0;
 const SNAP_FROM: f64 = 97.0; // the mockup: a slider at 97% or more means 100%
 
 struct ControllerIvars {
@@ -45,6 +48,12 @@ struct ControllerIvars {
     eq_preset_button: RefCell<Option<Retained<FlatButton>>>,
     engine_thread: RefCell<Option<JoinHandle<()>>>,
     settings_window: RefCell<Option<Retained<NSWindow>>>,
+    /// The EQ button of each app card, to light it when the EQ stops being flat.
+    eq_buttons: RefCell<HashMap<String, Retained<FlatButton>>>,
+    /// What the open popover shows (devices and apps), to see when it is out of date.
+    shown_signature: RefCell<String>,
+    /// True while the popover is being watched for changes.
+    watching: Cell<bool>,
     /// Present while the volume keys are taken over (Settings: "Volume keys").
     media_keys: RefCell<Option<MediaKeys>>,
 }
@@ -102,6 +111,11 @@ define_class!(
         #[unsafe(method(refreshSettings))]
         fn refresh_settings(&self) {
             self.show_settings_content();
+        }
+
+        #[unsafe(method(watchPopover))]
+        fn watch_popover(&self) {
+            self.watch_popover_once();
         }
 
         #[unsafe(method(refresh))]
@@ -298,6 +312,9 @@ impl Controller {
             eq_preset_button: RefCell::new(None),
             engine_thread: RefCell::new(None),
             settings_window: RefCell::new(None),
+            eq_buttons: RefCell::new(HashMap::new()),
+            shown_signature: RefCell::new(String::new()),
+            watching: Cell::new(false),
             media_keys: RefCell::new(None),
         });
         unsafe { msg_send![super(this), init] }
@@ -353,6 +370,38 @@ impl Controller {
             popover.showRelativeToRect_ofView_preferredEdge(button.bounds(), &button, NSRectEdge::MinY);
         }
         NSApplication::sharedApplication(mtm).activate();
+        if !self.ivars().watching.replace(true) {
+            self.run_after(sel!(watchPopover), WATCH_EVERY);
+        }
+    }
+
+    /// Rebuilds the open popover when a device or an app came or went, so it does not need reopening.
+    /// Not while a mouse button is down (a drag would break) or the EQ panel is open (it would close).
+    fn watch_popover_once(&self) {
+        let is_shown = self.ivars().popover.get().is_some_and(|popover| popover.isShown());
+        if !is_shown {
+            self.ivars().watching.set(false);
+            return;
+        }
+        let idle = NSEvent::pressedMouseButtons() == 0 && self.ivars().eq_popover.borrow().is_none();
+        if idle && self.content_signature() != *self.ivars().shown_signature.borrow() {
+            self.show_content();
+        }
+        self.run_after(sel!(watchPopover), WATCH_EVERY);
+    }
+
+    /// Everything on the popover that comes and goes by itself: devices, and the apps that are listed.
+    fn content_signature(&self) -> String {
+        let settings = settings::load(&self.ivars().settings_path).unwrap_or_default();
+        let uids = |devices: Vec<Device>| devices.into_iter().map(|device| device.uid).collect::<Vec<String>>();
+        format!(
+            "{:?} {:?} {:?} {:?} {:?}",
+            devices::default_output().ok(),
+            devices::default_input().ok(),
+            uids(devices::output_devices().unwrap_or_default()),
+            uids(devices::input_devices().unwrap_or_default()),
+            self.apps_to_show(&settings)
+        )
     }
 
     /// Builds the popover content fresh from the current devices, apps and settings.
@@ -360,6 +409,7 @@ impl Controller {
         let Some(popover) = self.ivars().popover.get() else { return };
         self.close_eq(); // its anchor view is about to be replaced
         let mtm = self.mtm();
+        *self.ivars().shown_signature.borrow_mut() = self.content_signature();
         let content = self.build_content(mtm);
         let view_controller = NSViewController::new(mtm);
         view_controller.setView(&content);
@@ -373,8 +423,12 @@ impl Controller {
     }
 
     fn run_later(&self, selector: Sel) {
+        self.run_after(selector, 0.0);
+    }
+
+    fn run_after(&self, selector: Sel, seconds: f64) {
         let nothing: Option<&AnyObject> = None;
-        let _: () = unsafe { msg_send![self, performSelector: selector, withObject: nothing, afterDelay: 0.0f64] };
+        let _: () = unsafe { msg_send![self, performSelector: selector, withObject: nothing, afterDelay: seconds] };
     }
 
     fn quit(&self) {
@@ -539,6 +593,7 @@ impl Controller {
     fn build_content(&self, mtm: MainThreadMarker) -> Retained<NSBox> {
         let settings = settings::load(&self.ivars().settings_path).unwrap_or_default();
         let inner_width = POPOVER_WIDTH - 2.0 * PADDING;
+        self.ivars().eq_buttons.borrow_mut().clear();
 
         let column = vertical_stack(mtm, 8.0);
         let add = |view: &NSView| {
@@ -776,9 +831,12 @@ impl Controller {
             let (key, name) = (key.to_string(), name.to_string());
             FlatButton::new(mtm, "EQ", !crate::eq::is_flat(&app.eq_gains), move || {
                 controller.show_eq(&key, &name);
-                (false, "EQ".to_string()) // the lit state is drawn from the settings next time the popover opens
+                // The panel is open now, so eq_key is this app. Lit while the EQ is not flat.
+                (!crate::eq::is_flat(&controller.current_eq_gains()), "EQ".to_string())
             })
         };
+
+        self.ivars().eq_buttons.borrow_mut().insert(key.to_string(), eq_button.clone());
 
         let who = vertical_stack(mtm, 1.0);
         who.addArrangedSubview(&label(mtm, name, 14.0, true, WHITE));
@@ -856,6 +914,10 @@ impl Controller {
     fn refresh_preset_label(&self) {
         if let Some(button) = self.ivars().eq_preset_button.borrow().as_ref() {
             button.set_title(&preset_button_title(&self.current_eq_gains()));
+        }
+        let key = self.ivars().eq_key.borrow().clone();
+        if let Some(app_button) = self.ivars().eq_buttons.borrow().get(&key) {
+            app_button.set_on(!crate::eq::is_flat(&self.current_eq_gains()));
         }
     }
 

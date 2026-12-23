@@ -97,6 +97,11 @@ define_class!(
 );
 
 impl FlatButton {
+    pub fn set_on(&self, on: bool) {
+        self.ivars().on.set(on);
+        self.setNeedsDisplay(true);
+    }
+
     pub fn set_title(&self, title: &str) {
         *self.ivars().title.borrow_mut() = title.to_string();
         self.invalidateIntrinsicContentSize();
