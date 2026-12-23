@@ -179,8 +179,11 @@ The log is wherever you send stdout, for example
 1. Bump `version` in `Cargo.toml` and merge it.
 2. Tag and push: `git tag v0.2.0 && git push origin v0.2.0`.
 
-The `release` workflow builds the app, publishes the GitHub release with `Laras-<version>.zip` and updates
-`Casks/laras.rb` (version and checksum). People get it with `brew upgrade --cask laras`.
+The `release` workflow builds the app, publishes the GitHub release with `Laras-<version>.zip` and prints the checksum
+in the run summary.
+3. Put that version and sha256 in `Casks/laras.rb` through a pull request (`main` is protected).
+
+After that, people get it with `brew upgrade --cask laras`.
 
 ## Icon
 
