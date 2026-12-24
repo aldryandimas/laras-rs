@@ -46,6 +46,29 @@ pub fn kind_for_transport(transport: u32) -> DeviceKind {
     }
 }
 
+/// Bluetooth and AirPlay run late and drift, so they must not be the clock of a multi-device tap.
+pub fn is_wireless(transport: u32) -> bool {
+    transport == kAudioDeviceTransportTypeBluetooth
+        || transport == kAudioDeviceTransportTypeBluetoothLE
+        || transport == kAudioDeviceTransportTypeAirPlay
+}
+
+/// Puts wired devices before wireless ones, otherwise keeps the order. The first device of a tap is its clock.
+pub fn wired_first(uids: &[String], known_devices: &[Device]) -> Vec<String> {
+    let mut wired = Vec::new();
+    let mut wireless = Vec::new();
+    for uid in uids {
+        let transport = known_devices.iter().find(|device| &device.uid == uid).map_or(0, |device| device.transport);
+        if is_wireless(transport) {
+            wireless.push(uid.clone());
+        } else {
+            wired.push(uid.clone());
+        }
+    }
+    wired.extend(wireless);
+    wired
+}
+
 fn system_object() -> AudioObjectID {
     kAudioObjectSystemObject as AudioObjectID
 }
@@ -128,6 +151,28 @@ mod tests {
         assert_eq!(kind_for_transport(kAudioDeviceTransportTypeDisplayPort), DeviceKind::Tv);
         assert_eq!(kind_for_transport(kAudioDeviceTransportTypeUSB), DeviceKind::Speaker);
         assert_eq!(kind_for_transport(kAudioDeviceTransportTypeBluetooth), DeviceKind::Speaker);
+    }
+
+    fn device(uid: &str, transport: u32) -> Device {
+        Device { id: 1, uid: uid.to_string(), name: uid.to_string(), transport }
+    }
+
+    #[test]
+    fn wired_devices_go_before_wireless_ones_and_keep_their_order() {
+        let known = [
+            device("pods", kAudioDeviceTransportTypeBluetooth),
+            device("tv", kAudioDeviceTransportTypeHDMI),
+            device("cam", kAudioDeviceTransportTypeUSB),
+            device("speaker", kAudioDeviceTransportTypeAirPlay),
+        ];
+        let uids: Vec<String> = ["pods", "tv", "speaker", "cam"].map(String::from).to_vec();
+        assert_eq!(wired_first(&uids, &known), ["tv", "cam", "pods", "speaker"]);
+    }
+
+    #[test]
+    fn a_device_we_do_not_know_counts_as_wired() {
+        let uids: Vec<String> = ["gone".to_string()].to_vec();
+        assert_eq!(wired_first(&uids, &[]), ["gone"]);
     }
 
     #[test]

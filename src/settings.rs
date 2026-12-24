@@ -107,6 +107,18 @@ pub fn target_outputs(routing: &OutputRouting, present: &[String], default_uid: 
     plugged_in
 }
 
+/// (chosen, plugged in) devices of a routing, to tell the user when a chosen device is missing.
+/// (0, 0) for an app that follows the default output.
+pub fn chosen_device_counts(routing: &OutputRouting, present: &[String]) -> (usize, usize) {
+    let chosen: Vec<&String> = match routing {
+        OutputRouting::SystemDefault => Vec::new(),
+        OutputRouting::Single(uid) => vec![uid],
+        OutputRouting::Multi(uids) => uids.iter().collect(),
+    };
+    let plugged_in = chosen.iter().filter(|uid| present.contains(**uid)).count();
+    (chosen.len(), plugged_in)
+}
+
 /// The Single choice that comes out of the current one: the first device of a Multi list, or the default.
 pub fn switch_to_single(routing: &OutputRouting) -> OutputRouting {
     match routing {
@@ -435,6 +447,15 @@ mod tests {
         assert!(settings.needs_tap());
         settings.output = OutputRouting::Multi(uids(&["tv", "pods"]));
         assert!(settings.needs_tap());
+    }
+
+    #[test]
+    fn chosen_device_counts_tell_how_many_are_missing() {
+        let present = uids(&["tv", "pods"]);
+        assert_eq!(chosen_device_counts(&OutputRouting::SystemDefault, &present), (0, 0));
+        assert_eq!(chosen_device_counts(&OutputRouting::Single("tv".to_string()), &present), (1, 1));
+        assert_eq!(chosen_device_counts(&OutputRouting::Single("gone".to_string()), &present), (1, 0));
+        assert_eq!(chosen_device_counts(&OutputRouting::Multi(uids(&["tv", "gone"])), &present), (2, 1));
     }
 
     #[test]

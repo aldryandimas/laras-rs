@@ -66,12 +66,13 @@ and drag the app to `/Applications`. The app is not notarized, so the first time
 **Devices**
 - **A different output for each app, or several at once.** The Out button on an app card opens a panel with Single
   (one device, or System Audio to follow the default) and Multi (tick any devices, the app plays on all of them). The
-  button shows how many ("Out 2"). If a chosen device is unplugged the app goes back to the default output.
+  button shows how many ("Out 2", or "Out 1/2" when one is unplugged). If every chosen device is unplugged the button
+  reads "Out !" and the app plays on the default output.
 - Switch the output and the mic from the popover. The list only shows up when external gear is plugged in.
 - Device priority: the device you pick last goes to the top. Plug something in or pull it out and Laras switches to the
   top device that is present. You can reorder the list in Settings.
 - Software volume for outputs that have no volume control, like an HDMI TV or a Multi-Output device. It scales every
-  app. A Multi-Output also lists its devices, each with its own volume.
+  app on that output, also apps you sent there with the Out button. A Multi-Output also lists its devices, each with its own volume.
 - F10, F11 and F12 control that volume (mute, down, up), with a small panel showing the result. Outputs that have a
   volume control are left to macOS.
 
@@ -102,7 +103,7 @@ device, mic and device volume go straight to Core Audio.
 - Per tap the order is EQ, then gain (smoothed over 30 ms), then the soft limiter.
 - Apps that are on a call are left alone, and so are apps that play to another device than the default output
   (unless you sent them to chosen devices yourself).
-- An app sent to several devices gets one aggregate device with all of them. The first device is the clock, the others
+- An app sent to several devices gets one aggregate device with all of them. The first device is the clock (a wired device before a Bluetooth or AirPlay one), the others
   are drift-compensated, and the EQ and gain run once for all.
 - Devices are polled every 500 ms.
 

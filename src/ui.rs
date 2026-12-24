@@ -21,7 +21,7 @@ use crate::eq::{preset_by_index, preset_name_for, BAND_COUNT, BAND_LABELS, PRESE
 use crate::engine::{self, bundle_matches_app, has_visible_text, is_system_service};
 use crate::login_item;
 use crate::media_keys::MediaKeys;
-use crate::settings::{self, complete_priority, move_among_present, switch_to_multi, switch_to_single, toggle_in_multi, AppSettings, OutputRouting, Settings};
+use crate::settings::{self, chosen_device_counts, complete_priority, move_among_present, switch_to_multi, switch_to_single, toggle_in_multi, AppSettings, OutputRouting, Settings};
 use crate::widgets::*;
 
 pub static QUIT: AtomicBool = AtomicBool::new(false);
@@ -265,12 +265,30 @@ fn sub_device_row(mtm: MainThreadMarker, device: &Device, width: f64) -> Retaine
     row
 }
 
-/// "Out" on the app card; "Out 2" when the app plays on two devices at once.
-fn output_button_title(routing: &OutputRouting) -> String {
-    match routing {
-        OutputRouting::Multi(uids) => format!("Out {}", uids.len()),
-        _ => "Out".to_string(),
+/// The Out button of an app card: its title, and whether it is lit.
+/// "Out 2" when the app plays on two devices, "Out 1/2" when one of two is unplugged,
+/// and "Out !" (not lit) when every chosen device is unplugged and the app plays on the default output.
+fn output_button_look(routing: &OutputRouting, present: &[String]) -> (String, bool) {
+    let (chosen, plugged_in) = chosen_device_counts(routing, present);
+    if chosen == 0 {
+        return ("Out".to_string(), false);
     }
+    if plugged_in == 0 {
+        return ("Out !".to_string(), false);
+    }
+    let title = match routing {
+        OutputRouting::Multi(_) if plugged_in == chosen => format!("Out {chosen}"),
+        OutputRouting::Multi(_) => format!("Out {plugged_in}/{chosen}"),
+        _ => "Out".to_string(),
+    };
+    (title, true)
+}
+
+/// How black the popover is, 0.0 clear glass to 1.0 solid. Lower if it feels too dark, higher if text is hard to read.
+const POPOVER_TINT: f64 = 0.6;
+
+fn present_output_uids() -> Vec<String> {
+    devices::output_devices().unwrap_or_default().into_iter().map(|device| device.uid).collect()
 }
 
 /// One line of the device panel: a mark (radio or check box), the name, and a small line under it.
@@ -728,9 +746,9 @@ impl Controller {
         let root = NSBox::new(mtm);
         root.setBoxType(NSBoxType::Custom);
         root.setTitlePosition(NSTitlePosition::NoTitle);
-        // Half-black tint over the popover glass: the desktop still blurs through, but bright
+        // Black tint over the popover glass: the desktop still blurs through, but bright
         // wallpapers or video behind it no longer wash out the gray text.
-        root.setFillColor(&NSColor::colorWithSRGBRed_green_blue_alpha(0.0, 0.0, 0.0, 0.5));
+        root.setFillColor(&NSColor::colorWithSRGBRed_green_blue_alpha(0.0, 0.0, 0.0, POPOVER_TINT));
         root.setBorderWidth(0.0);
         root.setContentViewMargins(NSSize::new(PADDING, PADDING));
         root.setContentView(Some(&column));
@@ -929,10 +947,11 @@ impl Controller {
         let output_button = {
             let controller = self.retained();
             let (key, name) = (key.to_string(), name.to_string());
-            FlatButton::new(mtm, &output_button_title(&app.output), !app.follows_default_output(), move || {
+            let (title, lit) = output_button_look(&app.output, &present_output_uids());
+            FlatButton::new(mtm, &title, lit, move || {
                 controller.show_devices(&key, &name);
-                let routing = controller.current_routing(&key);
-                (routing != OutputRouting::SystemDefault, output_button_title(&routing))
+                let (title, lit) = output_button_look(&controller.current_routing(&key), &present_output_uids());
+                (lit, title)
             })
         };
         self.ivars().output_buttons.borrow_mut().insert(key.to_string(), output_button.clone());
@@ -1048,8 +1067,9 @@ impl Controller {
 
         let routing = self.current_routing(&key);
         if let Some(button) = self.ivars().output_buttons.borrow().get(&key) {
-            button.set_on(routing != OutputRouting::SystemDefault);
-            button.set_title(&output_button_title(&routing));
+            let (title, lit) = output_button_look(&routing, &present_output_uids());
+            button.set_on(lit);
+            button.set_title(&title);
         }
     }
 
@@ -1357,4 +1377,25 @@ pub fn run_app(settings_path: PathBuf) -> Result<(), String> {
     }
     app.run();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn uids(list: &[&str]) -> Vec<String> {
+        list.iter().map(|uid| uid.to_string()).collect()
+    }
+
+    #[test]
+    fn out_button_shows_when_a_chosen_device_is_missing() {
+        let present = uids(&["tv", "pods"]);
+        let look = |routing| output_button_look(&routing, &present);
+        assert_eq!(look(OutputRouting::SystemDefault), ("Out".to_string(), false));
+        assert_eq!(look(OutputRouting::Single("tv".to_string())), ("Out".to_string(), true));
+        assert_eq!(look(OutputRouting::Single("gone".to_string())), ("Out !".to_string(), false));
+        assert_eq!(look(OutputRouting::Multi(uids(&["tv", "pods"]))), ("Out 2".to_string(), true));
+        assert_eq!(look(OutputRouting::Multi(uids(&["tv", "gone"]))), ("Out 1/2".to_string(), true));
+        assert_eq!(look(OutputRouting::Multi(uids(&["gone", "lost"]))), ("Out !".to_string(), false));
+    }
 }

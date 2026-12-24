@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime};
 use objc2_core_audio::AudioObjectID;
 
 use crate::audio::{default_output_device_uid, describe_processes, AudioProcess};
-use crate::devices;
+use crate::devices::{self, Device};
 use crate::eq::BAND_COUNT;
 use crate::settings::{self, target_outputs, top_priority, AppSettings, Settings};
 use crate::tap::{start_tap, Tap};
@@ -47,13 +47,17 @@ fn apps_to_manage(settings: &Settings, process_bundle_ids: &[String]) -> BTreeMa
     apps
 }
 
-/// Outputs with their own volume control are left alone. The rest get the software volume from settings.
-fn output_gain(settings: &Settings, output_uid: &Option<String>) -> f32 {
-    let has_hardware_volume = devices::default_output().is_ok_and(|id| devices::volume(id).is_some());
-    match output_uid {
-        Some(uid) if !has_hardware_volume => settings.software_output_gain(uid),
-        _ => 1.0,
+/// What the software output volume does to an app on these devices. Devices with their own volume control are
+/// left alone. A tap has one gain for all its devices, so with several the quietest software volume wins.
+fn output_gain(settings: &Settings, device_uids: &[String], outputs: &[Device]) -> f32 {
+    let mut gain = 1.0_f32;
+    for uid in device_uids {
+        let has_hardware_volume = outputs.iter().find(|device| &device.uid == uid).is_some_and(|device| devices::volume(device.id).is_some());
+        if !has_hardware_volume {
+            gain = gain.min(settings.software_output_gain(uid));
+        }
     }
+    gain
 }
 
 /// Apple services that show up as audio clients but are not apps the user mixes. Compared in lower case,
@@ -171,7 +175,8 @@ impl Engine {
         let Some(default_uid) = self.output_uid.clone() else {
             return;
         };
-        let present_uids: Vec<String> = devices::output_devices().unwrap_or_default().into_iter().map(|device| device.uid).collect();
+        let outputs = devices::output_devices().unwrap_or_default();
+        let present_uids: Vec<String> = outputs.iter().map(|device| device.uid.clone()).collect();
 
         let processes = match describe_processes() {
             Ok(processes) => processes,
@@ -183,7 +188,6 @@ impl Engine {
 
         let bundle_ids: Vec<String> = processes.iter().map(|process| process.bundle_id.clone()).collect();
         let apps = apps_to_manage(settings, &bundle_ids);
-        let output_gain = output_gain(settings, &self.output_uid);
 
         // Apps removed from settings lose their tap.
         let removed: Vec<String> = self.taps.keys().filter(|key| !apps.contains_key(*key)).cloned().collect();
@@ -200,11 +204,11 @@ impl Engine {
         }
 
         for (key, app) in &apps {
-            // The software output volume belongs to the default output, so an app sent elsewhere does not get it.
-            let app_output_gain = if app.follows_default_output() { output_gain } else { 1.0 };
+            // The first device of a tap is its clock: wired before wireless.
+            let device_uids = devices::wired_first(&target_outputs(&app.output, &present_uids, &default_uid), &outputs);
+            let app_output_gain = output_gain(settings, &device_uids, &outputs);
             let gain = app.gain() * app_output_gain;
             let needs_tap = app.needs_tap() || app_output_gain != 1.0;
-            let device_uids = target_outputs(&app.output, &present_uids, &default_uid);
             let matching: Vec<&AudioProcess> = processes.iter().filter(|process| bundle_matches_app(key, &process.bundle_id)).collect();
             let mut process_ids: Vec<AudioObjectID> = matching.iter().map(|process| process.object_id).collect();
             process_ids.sort();
