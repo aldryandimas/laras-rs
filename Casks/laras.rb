@@ -1,6 +1,6 @@
 cask "laras" do
-  version "0.1.0"
-  sha256 "d23971bc29fb50bea846d294f863300da7389e53903a7af0ca40ab288967f298"
+  version "0.1.1"
+  sha256 "62faf2b9adcec030c52d5a18906c927eff2eef7a47fa60ef0843874d9b32f3c2"
 
   url "https://github.com/aldryandimas/laras-rs/releases/download/v#{version}/Laras-#{version}.zip"
   name "Laras"
