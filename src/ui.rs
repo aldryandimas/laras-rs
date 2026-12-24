@@ -285,7 +285,7 @@ fn output_button_look(routing: &OutputRouting, present: &[String]) -> (String, b
 }
 
 /// How black the popover is, 0.0 clear glass to 1.0 solid. Lower if it feels too dark, higher if text is hard to read.
-const POPOVER_TINT: f64 = 0.6;
+const POPOVER_TINT: f64 = 0.4;
 
 fn present_output_uids() -> Vec<String> {
     devices::output_devices().unwrap_or_default().into_iter().map(|device| device.uid).collect()
