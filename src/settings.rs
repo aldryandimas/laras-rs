@@ -203,6 +203,13 @@ pub fn top_priority<'a>(priority: &[String], present: &'a [String]) -> Option<&'
 }
 
 impl Settings {
+    /// Every app goes back to following the default output (undoes all Out button pins).
+    pub fn follow_default_output_everywhere(&mut self) {
+        for app in self.apps.values_mut() {
+            app.output = OutputRouting::SystemDefault;
+        }
+    }
+
     /// What every app is multiplied by on this output. Square law, like FineTune: slider 50% is gain 0.25.
     pub fn software_output_gain(&self, device_uid: &str) -> f32 {
         let slider = self.software_output_slider(device_uid);
@@ -342,6 +349,15 @@ mod tests {
         assert_eq!(top_priority(&priority, &present).map(String::as_str), Some("tv"));
         assert_eq!(top_priority(&priority, &[]), None);
         assert_eq!(top_priority(&[], &present), None);
+    }
+
+    #[test]
+    fn choosing_the_main_output_unpins_every_app() {
+        let mut settings = Settings::default();
+        settings.apps.insert("com.a".to_string(), AppSettings { output: OutputRouting::Single("mac".to_string()), ..AppSettings::default() });
+        settings.apps.insert("com.b".to_string(), AppSettings { output: OutputRouting::Multi(vec!["mac".to_string(), "tv".to_string()]), ..AppSettings::default() });
+        settings.follow_default_output_everywhere();
+        assert!(settings.apps.values().all(|app| app.output == OutputRouting::SystemDefault));
     }
 
     fn uids(names: &[&str]) -> Vec<String> {
