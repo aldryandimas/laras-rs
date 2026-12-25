@@ -200,11 +200,14 @@ fn edit_app(path: &Path, key: &str, change: impl FnOnce(&mut AppSettings)) {
     edit_settings(path, |settings| change(settings.apps.entry(key.to_string()).or_default()));
 }
 
-/// Puts a device at the top of its priority list.
+/// Puts a device at the top of its priority list. Picking an output also unpins every app, so all of them move with it.
 fn remember_choice(path: &Path, device: &Device, is_output: bool) {
     edit_settings(path, |settings| {
         let priority = if is_output { &mut settings.output_priority } else { &mut settings.input_priority };
         settings::move_to_front(priority, &device.uid);
+        if is_output {
+            settings.follow_default_output_everywhere();
+        }
     });
 }
 
@@ -285,7 +288,7 @@ fn output_button_look(routing: &OutputRouting, present: &[String]) -> (String, b
 }
 
 /// How black the popover is, 0.0 clear glass to 1.0 solid. Lower if it feels too dark, higher if text is hard to read.
-const POPOVER_TINT: f64 = 0.6;
+const POPOVER_TINT: f64 = 0.4;
 
 fn present_output_uids() -> Vec<String> {
     devices::output_devices().unwrap_or_default().into_iter().map(|device| device.uid).collect()

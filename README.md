@@ -68,7 +68,8 @@ and drag the app to `/Applications`. The app is not notarized, so the first time
   (one device, or System Audio to follow the default) and Multi (tick any devices, the app plays on all of them). The
   button shows how many ("Out 2", or "Out 1/2" when one is unplugged). If every chosen device is unplugged the button
   reads "Out !" and the app plays on the default output.
-- Switch the output and the mic from the popover. The list only shows up when external gear is plugged in.
+- Switch the output and the mic from the popover. The list only shows up when external gear is plugged in. Picking an
+  output moves every app with it: the Out button pins of all apps are reset to System Audio.
 - Device priority: the device you pick last goes to the top. Plug something in or pull it out and Laras switches to the
   top device that is present. You can reorder the list in Settings.
 - Software volume for outputs that have no volume control, like an HDMI TV or a Multi-Output device. It scales every
