@@ -1,11 +1,18 @@
-# Push a tag like v0.2.0 (after bumping `version` in Cargo.toml) and this builds the app,
-# publishes the GitHub release and prints the checksum for Casks/laras.rb. On a pull request it only
-# builds and tests, so changes to this file or the build can be checked before a tag.
+# To release: bump `version` in Cargo.toml and merge to main. This builds the app, tags v<version>,
+# publishes the GitHub release and prints the checksum for Casks/laras.rb. A merge that leaves the version
+# alone only builds and tests (that version is already released). Pushing a v* tag by hand also releases.
+# On a pull request it only builds and tests, so changes can be checked before the merge.
 name: release
 
 on:
   push:
+    branches: [main]
     tags: ["v*"]
+    paths:
+      - ".github/workflows/release.yml"
+      - "scripts/bundle.sh"
+      - "Cargo.toml"
+      - "src/**"
   pull_request:
     paths:
       - ".github/workflows/release.yml"
@@ -36,6 +43,20 @@ jobs:
             exit 1
           fi
 
+      # Only a tag push or a push to main with a version that has no release yet publishes.
+      - name: Decide whether to publish
+        run: |
+          PUBLISH=false
+          if [ "$GITHUB_EVENT_NAME" = "push" ] && [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            PUBLISH=true
+          elif [ "$GITHUB_EVENT_NAME" = "push" ] && ! gh release view "v$VERSION" > /dev/null 2>&1; then
+            PUBLISH=true
+          fi
+          echo "PUBLISH=$PUBLISH" >> "$GITHUB_ENV"
+          if [ "$PUBLISH" = "false" ] && [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            echo "v$VERSION is already released: bump version in Cargo.toml to release again." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
       - run: cargo test
 
       # No certificate on the runner, so the app is signed ad-hoc ("-").
@@ -50,13 +71,14 @@ jobs:
           name: Laras-${{ env.VERSION }}
           path: Laras-${{ env.VERSION }}.zip
 
+      # Creates the tag v<version> on this commit when it does not exist yet.
       - name: Publish the release
-        if: startsWith(github.ref, 'refs/tags/v')
-        run: gh release create "$GITHUB_REF_NAME" "Laras-$VERSION.zip" --title "Laras $VERSION" --generate-notes
+        if: env.PUBLISH == 'true'
+        run: gh release create "v$VERSION" "Laras-$VERSION.zip" --target "$GITHUB_SHA" --title "Laras $VERSION" --generate-notes
 
       # main is protected, so the workflow cannot commit the cask itself.
       - name: Show the cask checksum
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: env.PUBLISH == 'true'
         run: |
           SHA256=$(shasum -a 256 "Laras-$VERSION.zip" | cut -d ' ' -f 1)
           echo "Update Casks/laras.rb in a pull request: version \"$VERSION\", sha256 \"$SHA256\"" >> "$GITHUB_STEP_SUMMARY"
