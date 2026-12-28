@@ -70,7 +70,7 @@ and drag the app to `/Applications`. The app is not notarized, so the first time
   reads "Out !" and the app plays on the default output.
 - Switch the output and the mic from the popover. The list only shows up when external gear is plugged in.
 - Device priority: the device you pick last goes to the top. Plug something in or pull it out and Laras switches to the
-  top device that is present. You can reorder the list in Settings.
+  top device that is present. A connected Bluetooth output wins over the list. You can reorder the list in Settings.
 - Software volume for outputs that have no volume control, like an HDMI TV or a Multi-Output device. It scales every
   app on that output, also apps you sent there with the Out button. A Multi-Output also lists its devices, each with its own volume.
 - F10, F11 and F12 control that volume (mute, down, up), with a small panel showing the result. Outputs that have a

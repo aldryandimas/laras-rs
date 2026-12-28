@@ -6,12 +6,13 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
+use objc2::rc::autoreleasepool;
 use objc2_core_audio::AudioObjectID;
 
 use crate::audio::{default_output_device_uid, describe_processes, AudioProcess};
 use crate::devices::{self, Device};
 use crate::eq::BAND_COUNT;
-use crate::settings::{self, target_outputs, top_priority, AppSettings, Settings};
+use crate::settings::{self, target_outputs, top_output, top_priority, AppSettings, Settings};
 use crate::tap::{start_tap, Tap};
 
 /// How often running apps are scanned. A settings change is picked up sooner (every 100 ms).
@@ -144,7 +145,8 @@ impl Engine {
         output_uids.sort();
         if output_uids != self.known_output_uids {
             self.known_output_uids = output_uids.clone();
-            if let Some(top) = top_priority(&settings.output_priority, &output_uids) {
+            let bluetooth_uids: Vec<String> = outputs.iter().filter(|device| devices::is_bluetooth(device.transport)).map(|device| device.uid.clone()).collect();
+            if let Some(top) = top_output(&settings.output_priority, &bluetooth_uids, &output_uids) {
                 if let Some(device) = outputs.iter().find(|device| &device.uid == top) {
                     if devices::default_output().ok() != Some(device.id) {
                         self.log(&format!("output priority: switching to {}", device.name));
@@ -295,8 +297,11 @@ pub fn run(settings_path: &Path, quit: &AtomicBool) -> Result<(), String> {
             settings_modified = modified;
         }
         if settings_changed || last_scan.elapsed() >= CHECK_EVERY {
-            engine.sync(&settings);
-            engine.apply_device_priority(&settings);
+            // This thread has no run loop, so nothing else frees what Core Audio autoreleases.
+            autoreleasepool(|_| {
+                engine.sync(&settings);
+                engine.apply_device_priority(&settings);
+            });
             last_scan = Instant::now();
         }
         std::thread::sleep(SETTINGS_CHECK_EVERY);

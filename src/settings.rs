@@ -202,6 +202,12 @@ pub fn top_priority<'a>(priority: &[String], present: &'a [String]) -> Option<&'
     None
 }
 
+/// The output to switch to: a connected Bluetooth device wins over the priority list.
+/// The list still decides between two Bluetooth devices, and for everything else.
+pub fn top_output<'a>(priority: &[String], bluetooth: &'a [String], present: &'a [String]) -> Option<&'a String> {
+    top_priority(priority, bluetooth).or_else(|| bluetooth.first()).or_else(|| top_priority(priority, present))
+}
+
 impl Settings {
     /// What every app is multiplied by on this output. Square law, like FineTune: slider 50% is gain 0.25.
     pub fn software_output_gain(&self, device_uid: &str) -> f32 {
@@ -346,6 +352,15 @@ mod tests {
 
     fn uids(names: &[&str]) -> Vec<String> {
         names.iter().map(|name| name.to_string()).collect()
+    }
+
+    #[test]
+    fn a_connected_bluetooth_output_wins_over_the_priority_list() {
+        let priority = uids(&["mac", "buds", "speaker"]);
+        let present = uids(&["mac", "speaker", "buds", "new"]);
+        assert_eq!(top_output(&priority, &uids(&["speaker", "buds"]), &present).map(String::as_str), Some("buds"));
+        assert_eq!(top_output(&priority, &uids(&["new"]), &present).map(String::as_str), Some("new"));
+        assert_eq!(top_output(&priority, &[], &present).map(String::as_str), Some("mac"));
     }
 
     #[test]

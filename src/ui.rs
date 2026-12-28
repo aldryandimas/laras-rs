@@ -218,6 +218,9 @@ fn move_priority(path: &Path, present: &[String], uid: &str, is_output: bool, up
     edit_settings(path, |settings| {
         let saved = if is_output { &mut settings.output_priority } else { &mut settings.input_priority };
         let mut priority = complete_priority(saved, present);
+        if is_output {
+            priority = devices::bluetooth_first(&priority, &devices::output_devices().unwrap_or_default());
+        }
         move_among_present(&mut priority, present, uid, up);
         *saved = priority;
     });
@@ -291,26 +294,46 @@ fn present_output_uids() -> Vec<String> {
     devices::output_devices().unwrap_or_default().into_iter().map(|device| device.uid).collect()
 }
 
-/// One line of the device panel: a mark (radio or check box), the name, and a small line under it.
-/// A row that is not `enabled` is dimmed and does nothing.
-fn route_row(mtm: MainThreadMarker, mark: &str, title: &str, detail: Option<&str>, selected: bool, enabled: bool, width: f64, on_click: impl Fn() + 'static) -> Retained<ClickStack> {
-    let row = ClickStack::new(mtm, move || {
-        if enabled {
-            on_click();
-        }
-    });
+/// An SF Symbol tinted in one color.
+fn symbol_view(mtm: MainThreadMarker, symbol: &str, color: u8) -> Option<Retained<NSImageView>> {
+    let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(symbol), None)?;
+    let view = NSImageView::imageViewWithImage(&image, mtm);
+    view.setContentTintColor(Some(&gray(color)));
+    Some(view)
+}
+
+/// A clickable device line: round icon, name with an optional small line under it, and a mark on the right.
+fn device_row(mtm: MainThreadMarker, icon: &str, title: &str, detail: Option<&str>, mark: Option<&str>, selected: bool, width: f64, on_click: impl Fn() + 'static) -> Retained<ClickStack> {
+    let row = ClickStack::new(mtm, on_click);
     row.setOrientation(NSUserInterfaceLayoutOrientation::Horizontal);
     row.setAlignment(NSLayoutAttribute::CenterY);
-    row.setSpacing(8.0);
+    row.setSpacing(10.0);
 
-    let text_color = if enabled { WHITE } else { MUTED_TEXT };
+    // Round icon: white when selected, #262626 otherwise.
+    let circle = NSBox::new(mtm);
+    circle.setBoxType(NSBoxType::Custom);
+    circle.setTitlePosition(NSTitlePosition::NoTitle);
+    circle.setBorderWidth(0.0);
+    circle.setCornerRadius(15.0);
+    circle.setFillColor(&gray(if selected { WHITE } else { LINE }));
+    circle.setContentViewMargins(NSSize::new(0.0, 0.0));
+    if let Some(view) = symbol_view(mtm, icon, if selected { BLACK } else { WHITE }) {
+        circle.setContentView(Some(&view));
+    }
+    fix_size(&circle, 30.0, 30.0);
+
     let words = vertical_stack(mtm, 1.0);
-    words.addArrangedSubview(&label(mtm, title, 13.0, selected, text_color));
+    words.addArrangedSubview(&label(mtm, title, 14.0, selected, WHITE));
     if let Some(detail) = detail {
         words.addArrangedSubview(&label(mtm, detail, 11.0, false, MUTED_TEXT));
     }
-    row.addView_inGravity(&label(mtm, mark, 14.0, false, text_color), NSStackViewGravity::Leading);
+
+    // Icon and name on the left, the mark pinned to the right edge.
+    row.addView_inGravity(&circle, NSStackViewGravity::Leading);
     row.addView_inGravity(&words, NSStackViewGravity::Leading);
+    if let Some(view) = mark.and_then(|mark| symbol_view(mtm, mark, if selected { WHITE } else { DIM })) {
+        row.addView_inGravity(&view, NSStackViewGravity::Trailing);
+    }
     fix_width(&row, width);
     row
 }
@@ -646,7 +669,7 @@ impl Controller {
         fix_width(&mic_card, inner_width);
         add(&mic_card);
 
-        add(&label(mtm, "When a device is plugged in or removed, Laras switches to the top one that is present.", 11.0, false, MUTED_TEXT));
+        add(&label(mtm, "When a device is plugged in or removed, Laras switches to the top one that is present. Bluetooth output goes first.", 11.0, false, MUTED_TEXT));
 
         let root = NSBox::new(mtm);
         root.setBoxType(NSBoxType::Custom);
@@ -668,7 +691,11 @@ impl Controller {
 
         let stack = vertical_stack(mtm, 6.0);
         let mut rank = 0;
-        for uid in complete_priority(saved, &present) {
+        let mut order = complete_priority(saved, &present);
+        if is_output {
+            order = devices::bluetooth_first(&order, present_devices);
+        }
+        for uid in order {
             let Some(device) = present_devices.iter().find(|device| device.uid == uid) else { continue };
             rank += 1;
             let row = horizontal_stack(mtm, 6.0);
@@ -763,8 +790,7 @@ impl Controller {
         // The device list only exists when something external is plugged in.
         if outputs.iter().any(Device::is_external) {
             for device in outputs {
-                let row = self.build_device_row(mtm, device, device.id == default_id);
-                fix_width(&row, width);
+                let row = self.build_device_row(mtm, device, device.id == default_id, width);
                 stack.addArrangedSubview(&row);
             }
         }
@@ -801,45 +827,19 @@ impl Controller {
         card(mtm, &stack)
     }
 
-    fn build_device_row(&self, mtm: MainThreadMarker, device: &Device, selected: bool) -> Retained<ClickStack> {
+    fn build_device_row(&self, mtm: MainThreadMarker, device: &Device, selected: bool, width: f64) -> Retained<ClickStack> {
         let id = device.id;
         let chosen = device.clone();
         let path = self.ivars().settings_path.clone();
-        let controller: Retained<Controller> = unsafe { Retained::retain(self as *const Controller as *mut Controller) }.unwrap();
-        let row = ClickStack::new(mtm, move || {
+        let controller = self.retained();
+        let mark = selected.then_some("checkmark");
+        device_row(mtm, device_symbol(device.kind()), &device.name, None, mark, selected, width, move || {
             if let Err(message) = devices::set_default_output(id) {
                 eprintln!("could not change output: {message}");
             }
             remember_choice(&path, &chosen, true);
             controller.refresh_later();
-        });
-        row.setOrientation(NSUserInterfaceLayoutOrientation::Horizontal);
-        row.setAlignment(NSLayoutAttribute::CenterY);
-        row.setSpacing(10.0);
-
-        // Round icon: white when selected, #262626 otherwise.
-        let circle = NSBox::new(mtm);
-        circle.setBoxType(NSBoxType::Custom);
-        circle.setTitlePosition(NSTitlePosition::NoTitle);
-        circle.setBorderWidth(0.0);
-        circle.setCornerRadius(15.0);
-        circle.setFillColor(&gray(if selected { WHITE } else { LINE }));
-        circle.setContentViewMargins(NSSize::new(0.0, 0.0));
-        let symbol = NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(device_symbol(device.kind())), None);
-        if let Some(symbol) = symbol {
-            let icon = NSImageView::imageViewWithImage(&symbol, mtm);
-            icon.setContentTintColor(Some(&gray(if selected { BLACK } else { WHITE })));
-            circle.setContentView(Some(&icon));
-        }
-        fix_size(&circle, 30.0, 30.0);
-
-        let name = label(mtm, &device.name, 14.0, selected, WHITE);
-        let check = label(mtm, if selected { "✓" } else { "" }, 14.0, false, WHITE);
-        // Icon and name on the left, the check mark pinned to the right edge.
-        row.addView_inGravity(&circle, NSStackViewGravity::Leading);
-        row.addView_inGravity(&name, NSStackViewGravity::Leading);
-        row.addView_inGravity(&check, NSStackViewGravity::Trailing);
-        row
+        })
     }
 
     fn build_mic_row(&self, mtm: MainThreadMarker, mics: &[Device]) -> Retained<NSStackView> {
@@ -1075,6 +1075,7 @@ impl Controller {
 
     fn build_device_content(&self, mtm: MainThreadMarker, key: &str, name: &str) -> Retained<NSBox> {
         const PANEL_WIDTH: f64 = 260.0;
+        const ROW_WIDTH: f64 = PANEL_WIDTH - 2.0 * CARD_PADDING;
         let path = self.ivars().settings_path.clone();
         let controller = self.retained();
         let routing = self.current_routing(key);
@@ -1092,8 +1093,11 @@ impl Controller {
             })
         };
         let modes = horizontal_stack(mtm, 8.0);
-        modes.addArrangedSubview(&mode_button("Single", false));
-        modes.addArrangedSubview(&mode_button("Multi", true));
+        for (title, wants_multi) in [("Single", false), ("Multi", true)] {
+            let button = mode_button(title, wants_multi);
+            fix_width(&button, (PANEL_WIDTH - 8.0) / 2.0);
+            modes.addArrangedSubview(&button);
+        }
 
         let title = horizontal_stack(mtm, 8.0);
         title.addArrangedSubview(&label(mtm, "Output", 14.0, true, WHITE));
@@ -1102,17 +1106,18 @@ impl Controller {
         let outputs = devices::output_devices().unwrap_or_default();
         let default_name = outputs.iter().find(|device| device.uid == default_uid).map_or("", |device| device.name.as_str());
 
-        let list = vertical_stack(mtm, 4.0);
-        let system_row = {
+        let list = vertical_stack(mtm, 8.0);
+        // Several devices cannot include "whatever the system uses", so multi mode leaves it out.
+        if !is_multi {
             let (path, key, controller) = (path.clone(), key.to_string(), controller.clone());
             let selected = routing == OutputRouting::SystemDefault;
-            let detail = if is_multi { "Not available in multi mode" } else { default_name };
-            route_row(mtm, if selected { "●" } else { "○" }, "System Audio", Some(detail), selected, !is_multi, PANEL_WIDTH, move || {
+            let detail = format!("Follows {default_name}");
+            let mark = selected.then_some("checkmark");
+            list.addArrangedSubview(&device_row(mtm, "gearshape", "System Audio", Some(&detail), mark, selected, ROW_WIDTH, move || {
                 edit_app(&path, &key, |app| app.output = OutputRouting::SystemDefault);
                 controller.run_later(sel!(refreshDevicePanel));
-            })
-        };
-        list.addArrangedSubview(&system_row);
+            }));
+        }
 
         for device in &outputs {
             if !devices::sub_devices(device.id).is_empty() {
@@ -1124,14 +1129,15 @@ impl Controller {
                 OutputRouting::Multi(chosen) => chosen.contains(&uid),
                 OutputRouting::SystemDefault => false,
             };
+            // In multi mode every row shows a circle, so it is clear that several can be ticked.
             let mark = match (is_multi, selected) {
-                (true, true) => "☑",
-                (true, false) => "☐",
-                (false, true) => "●",
-                (false, false) => "○",
+                (true, true) => Some("checkmark.circle.fill"),
+                (true, false) => Some("circle"),
+                (false, true) => Some("checkmark"),
+                (false, false) => None,
             };
             let (path, key, controller) = (path.clone(), key.to_string(), controller.clone());
-            let row = route_row(mtm, mark, &device.name, None, selected, true, PANEL_WIDTH, move || {
+            let row = device_row(mtm, device_symbol(device.kind()), &device.name, None, mark, selected, ROW_WIDTH, move || {
                 edit_app(&path, &key, |app| {
                     app.output = match &app.output {
                         OutputRouting::Multi(chosen) => {
@@ -1150,7 +1156,12 @@ impl Controller {
         let column = vertical_stack(mtm, 10.0);
         column.addArrangedSubview(&title);
         column.addArrangedSubview(&modes);
-        column.addArrangedSubview(&list);
+        if is_multi {
+            column.addArrangedSubview(&label(mtm, "Sound plays on every ticked device.", 11.0, false, MUTED_TEXT));
+        }
+        let list_card = card(mtm, &list);
+        fix_width(&list_card, PANEL_WIDTH);
+        column.addArrangedSubview(&list_card);
 
         let root = NSBox::new(mtm);
         root.setBoxType(NSBoxType::Custom);
