@@ -105,6 +105,8 @@ struct RunningTap {
     process_ids: Vec<AudioObjectID>,
     /// The output devices (UIDs) the tap plays on. A tap is bound to them, so another list means a new tap.
     device_uids: Vec<String>,
+    /// Sample rate of the first device when the tap was built. The EQ and volume ramp are worked out for it.
+    sample_rate: f64,
 }
 
 struct Engine {
@@ -208,6 +210,8 @@ impl Engine {
         for (key, app) in &apps {
             // The first device of a tap is its clock: wired before wireless.
             let device_uids = devices::wired_first(&target_outputs(&app.output, &present_uids, &default_uid), &outputs);
+            let clock_device = outputs.iter().find(|device| device_uids.first() == Some(&device.uid));
+            let sample_rate = clock_device.map_or(0.0, |device| devices::sample_rate(device.id));
             let app_output_gain = output_gain(settings, &device_uids, &outputs);
             let gain = app.gain() * app_output_gain;
             let needs_tap = app.needs_tap() || app_output_gain != 1.0;
@@ -233,10 +237,10 @@ impl Engine {
 
             // A tap plays on the devices it was built for. If they changed (the default output moved, a device
             // was plugged in or the user picked others), start over now instead of playing on the old ones.
-            if self.taps.get(key).is_some_and(|running| running.device_uids != device_uids) {
+            if self.taps.get(key).is_some_and(|running| running.device_uids != device_uids || running.sample_rate != sample_rate) {
                 self.taps.remove(key);
                 self.at_unity_since.remove(key);
-                self.log(&format!("tap off  {key} (output devices changed)"));
+                self.log(&format!("tap off  {key} (output devices or sample rate changed)"));
             }
 
             if !needs_tap {
@@ -262,7 +266,7 @@ impl Engine {
                 Ok(tap) => {
                     self.log(&format!("tap on   {key} ({} processes, {} devices), gain {:.2}", process_ids.len(), device_uids.len(), gain));
                     self.retry_after.remove(key);
-                    self.taps.insert(key.clone(), RunningTap { tap, process_ids, device_uids });
+                    self.taps.insert(key.clone(), RunningTap { tap, process_ids, device_uids, sample_rate });
                 }
                 Err(message) => {
                     self.log(&format!("tap FAILED {key}: {message}"));

@@ -154,6 +154,8 @@ fn copy_frames(source: &AudioBuffer, destination: &mut AudioBuffer) {
                     sample = frame_samples.iter().sum::<f32>() / source_channels as f32;
                 } else if channel < source_channels {
                     sample = unsafe { *source_data.add(frame * source_channels + channel) };
+                } else if source_channels == 1 && channel == 1 {
+                    sample = unsafe { *source_data.add(frame) };
                 }
             }
             unsafe { *destination_data.add(frame * destination_channels + channel) = sample };
@@ -195,27 +197,37 @@ pub fn process_audio(
             unsafe { std::ptr::write_bytes(out_data, 0, out_samples) };
             continue;
         };
-        let in_samples = (inp.mDataByteSize as usize / 4).min(out_samples);
         let in_data = inp.mData as *const f32;
-        let channels = (inp.mNumberChannels as usize).max(1);
+        let in_channels = (inp.mNumberChannels as usize).max(1);
+        let out_channels = (out.mNumberChannels as usize).max(1);
+        let frames = (inp.mDataByteSize as usize / 4 / in_channels).min(out_samples / out_channels);
+        unsafe { std::ptr::write_bytes(out_data, 0, out_samples) };
 
         // Every buffer ramps from the same starting gain, so channels stay in step.
         let mut buffer_gain = start_gain;
-        for sample_index in 0..in_samples {
-            buffer_gain += (target - buffer_gain) * ramp;
-            let sample = unsafe { *in_data.add(sample_index) };
-            let equalized = equalizer.process(sample, index * channels + sample_index % channels);
-            unsafe { *out_data.add(sample_index) = soft_limit(equalized * buffer_gain) };
-        }
-        if in_samples < out_samples {
-            unsafe { std::ptr::write_bytes(out_data.add(in_samples), 0, out_samples - in_samples) };
+        for frame in 0..frames {
+            let mut mono = 0.0;
+            for channel in 0..in_channels {
+                buffer_gain += (target - buffer_gain) * ramp;
+                let sample = unsafe { *in_data.add(frame * in_channels + channel) };
+                let equalized = equalizer.process(sample, index * in_channels + channel);
+                let finished = soft_limit(equalized * buffer_gain);
+                // A mono device (a Bluetooth headset in call mode) hears all channels mixed.
+                if out_channels == 1 {
+                    mono += finished / in_channels as f32;
+                } else if channel < out_channels {
+                    unsafe { *out_data.add(frame * out_channels + channel) = finished };
+                }
+            }
+            if out_channels == 1 {
+                unsafe { *out_data.add(frame) = mono };
+            }
         }
         end_gain = buffer_gain;
     }
     smoothed.store(end_gain.to_bits(), Ordering::Relaxed);
 
-    // ponytail: the first output device gets the sound as the tap has it (stereo), so it should be a stereo device.
-    // The EQ runs once into it; every other device gets a copy.
+    // The EQ runs once into the first device; every other device gets a copy.
     if input_buffers.is_empty() {
         return;
     }
@@ -442,6 +454,32 @@ mod tests {
         process_audio(input_list, output_list, &gain_bits, &smoothed, 1.0, &mut flat_equalizer());
 
         assert_eq!(surround, [0.5, 0.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn a_mono_first_device_hears_left_and_right_mixed_at_normal_speed() {
+        // A Bluetooth headset in call mode has one output channel. The tap is still stereo.
+        let mut tap_audio = [0.5f32, 0.1, 0.3, 0.1, -0.5, -0.1]; // three frames
+        let mut headset = [9.0f32; 3];
+        let buffer = |samples: &mut [f32], channels: u32| AudioBuffer { mNumberChannels: channels, mDataByteSize: (samples.len() * 4) as u32, mData: samples.as_mut_ptr() as *mut std::ffi::c_void };
+        let input = BufferList { count: 1, buffers: [buffer(&mut tap_audio, 2)] };
+        let mut output = BufferList { count: 1, buffers: [buffer(&mut headset, 1)] };
+
+        let gain_bits = AtomicU32::new(1.0f32.to_bits());
+        let smoothed = AtomicU32::new(1.0f32.to_bits());
+        let input_list = unsafe { &*(&input as *const BufferList<1> as *const AudioBufferList) };
+        let output_list = unsafe { &mut *(&mut output as *mut BufferList<1> as *mut AudioBufferList) };
+        process_audio(input_list, output_list, &gain_bits, &smoothed, 1.0, &mut flat_equalizer());
+
+        assert_eq!(headset, [0.3, 0.2, -0.3]);
+
+        // A stereo device after a mono one gets the sound on both sides.
+        let mut mono_first = [9.0f32; 3];
+        let mut stereo_second = [9.0f32; 6];
+        let mut output = BufferList { count: 2, buffers: [buffer(&mut mono_first, 1), buffer(&mut stereo_second, 2)] };
+        let output_list = unsafe { &mut *(&mut output as *mut BufferList<2> as *mut AudioBufferList) };
+        process_audio(input_list, output_list, &gain_bits, &smoothed, 1.0, &mut flat_equalizer());
+        assert_eq!(stereo_second, [0.3, 0.3, 0.2, 0.2, -0.3, -0.3]);
     }
 
     #[test]

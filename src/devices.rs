@@ -141,6 +141,11 @@ pub fn set_default_input(id: AudioObjectID) -> Result<(), String> {
     write_property(system_object(), kAudioHardwarePropertyDefaultInputDevice, kAudioObjectPropertyScopeGlobal, id)
 }
 
+/// Changes under a running tap, e.g. a Bluetooth headset drops to 16 kHz when its mic opens.
+pub fn sample_rate(id: AudioObjectID) -> f64 {
+    read_property(id, kAudioDevicePropertyNominalSampleRate).unwrap_or(0.0)
+}
+
 /// 0.0 to 1.0, or None when the device has no volume control (some HDMI screens).
 pub fn volume(id: AudioObjectID) -> Option<f32> {
     read_scoped_property::<f32>(id, VIRTUAL_MAIN_VOLUME, kAudioObjectPropertyScopeOutput).ok()
