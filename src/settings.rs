@@ -202,6 +202,12 @@ pub fn top_priority<'a>(priority: &[String], present: &'a [String]) -> Option<&'
     None
 }
 
+/// The output to switch to: a connected Bluetooth device wins over the priority list.
+/// The list still decides between two Bluetooth devices, and for everything else.
+pub fn top_output<'a>(priority: &[String], bluetooth: &'a [String], present: &'a [String]) -> Option<&'a String> {
+    top_priority(priority, bluetooth).or_else(|| bluetooth.first()).or_else(|| top_priority(priority, present))
+}
+
 impl Settings {
     /// Every app goes back to following the default output (undoes all Out button pins).
     pub fn follow_default_output_everywhere(&mut self) {
@@ -266,7 +272,9 @@ pub fn save(path: &Path, settings: &Settings) -> Result<(), String> {
     let text = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
     let temp_path = path.with_extension("json.tmp");
     fs::write(&temp_path, text).map_err(|e| format!("writing {}: {e}", temp_path.display()))?;
-    fs::rename(&temp_path, path).map_err(|e| format!("renaming settings file: {e}"))
+    fs::rename(&temp_path, path).map_err(|e| format!("renaming settings file: {e}"))?;
+    crate::engine::wake();
+    Ok(())
 }
 
 #[cfg(test)]
@@ -362,6 +370,15 @@ mod tests {
 
     fn uids(names: &[&str]) -> Vec<String> {
         names.iter().map(|name| name.to_string()).collect()
+    }
+
+    #[test]
+    fn a_connected_bluetooth_output_wins_over_the_priority_list() {
+        let priority = uids(&["mac", "buds", "speaker"]);
+        let present = uids(&["mac", "speaker", "buds", "new"]);
+        assert_eq!(top_output(&priority, &uids(&["speaker", "buds"]), &present).map(String::as_str), Some("buds"));
+        assert_eq!(top_output(&priority, &uids(&["new"]), &present).map(String::as_str), Some("new"));
+        assert_eq!(top_output(&priority, &[], &present).map(String::as_str), Some("mac"));
     }
 
     #[test]

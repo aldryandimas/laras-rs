@@ -109,6 +109,10 @@ struct Coefficients {
 }
 
 fn peaking_coefficients(frequency: f64, gain_db: f32, sample_rate: f64) -> Coefficients {
+    // A band above half the sample rate cannot exist, and its filter would be unstable. Pass the sound through.
+    if frequency >= sample_rate / 2.0 {
+        return Coefficients { b0: 1.0, ..Coefficients::default() };
+    }
     let amplitude = 10f64.powf(gain_db as f64 / 40.0);
     let omega = 2.0 * std::f64::consts::PI * frequency / sample_rate;
     let alpha = omega.sin() / (2.0 * Q);
@@ -193,6 +197,15 @@ impl Equalizer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_band_above_half_the_sample_rate_does_not_blow_up() {
+        let mut gains = [0.0; BAND_COUNT];
+        gains[9] = 12.0; // 16 kHz, on a headset running at 24 kHz
+        let mut equalizer = Equalizer::new(24000.0, &gains);
+        let loudest = (0..2400).map(|n| equalizer.process(if n == 0 { 1.0 } else { 0.0 }, 0).abs()).fold(0.0f32, f32::max);
+        assert!(loudest <= 1.0, "one click must not grow, got {loudest}");
+    }
 
     const RATE: f64 = 48000.0;
 

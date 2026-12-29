@@ -1,26 +1,41 @@
 // The engine: keeps one tap per app that needs it, and nothing for apps at 100%.
-// Reads settings.json (reloads when it changes) and checks running apps twice a second.
+// Reads settings.json (reloads when it changes) and checks running apps once a second.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
+use std::thread::Thread;
 use std::time::{Duration, Instant, SystemTime};
 
+use objc2::rc::autoreleasepool;
 use objc2_core_audio::AudioObjectID;
 
 use crate::audio::{default_output_device_uid, describe_processes, AudioProcess};
 use crate::devices::{self, Device};
 use crate::eq::BAND_COUNT;
-use crate::settings::{self, target_outputs, top_priority, AppSettings, Settings};
+use crate::settings::{self, target_outputs, top_output, top_priority, AppSettings, Settings};
 use crate::tap::{start_tap, Tap};
 
-/// How often running apps are scanned. A settings change is picked up sooner (every 100 ms).
-const CHECK_EVERY: Duration = Duration::from_millis(500);
-const SETTINGS_CHECK_EVERY: Duration = Duration::from_millis(100);
+/// How often running apps are scanned. A settings change made by this process wakes the engine right away.
+const CHECK_EVERY: Duration = Duration::from_secs(1);
+/// A slider saves many times a second, so the engine rests this long after picking up a change.
+const AFTER_SETTINGS_CHANGE: Duration = Duration::from_millis(100);
+/// A running tap keeps the audio hardware on, and then the Mac never idle sleeps.
+const KEEP_SILENT_TAP_FOR: Duration = Duration::from_secs(30);
 const RETRY_FAILED_TAP_AFTER: Duration = Duration::from_secs(5);
 /// A tap at 100% stays alive this long before it is released. Building or destroying a tap
 /// mutes the app for a moment (an audible click), so dragging back and forth over 97% must not do it each time.
 const KEEP_TAP_AT_UNITY_FOR: Duration = Duration::from_secs(3);
+
+static ENGINE_THREAD: OnceLock<Thread> = OnceLock::new();
+
+/// Makes the engine look at the settings now instead of at its next scan.
+pub fn wake() {
+    if let Some(engine_thread) = ENGINE_THREAD.get() {
+        engine_thread.unpark();
+    }
+}
 
 /// "com.ardia.browser" matches itself and its helpers ("com.ardia.browser.helper"),
 /// but not "com.ardia.browser2".
@@ -99,11 +114,20 @@ fn leave_untapped_reason(processes: &[&AudioProcess], allowed_output_ids: &[Audi
     None
 }
 
+/// True when the app is silent and can do without a tap until it plays again. Only for an app at 100% on the
+/// default output: a muted, lowered or routed app would be loud or on the wrong device for a moment on resume.
+fn can_release_silent_tap(processes: &[&AudioProcess], gain: f32, follows_default: bool) -> bool {
+    let is_playing = processes.iter().any(|process| process.is_playing);
+    !is_playing && gain == 1.0 && follows_default
+}
+
 struct RunningTap {
     tap: Tap,
     process_ids: Vec<AudioObjectID>,
     /// The output devices (UIDs) the tap plays on. A tap is bound to them, so another list means a new tap.
     device_uids: Vec<String>,
+    /// Sample rate of the first device when the tap was built. The EQ and volume ramp are worked out for it.
+    sample_rate: f64,
 }
 
 struct Engine {
@@ -111,6 +135,7 @@ struct Engine {
     output_uid: Option<String>,
     retry_after: HashMap<String, Instant>,
     at_unity_since: HashMap<String, Instant>,
+    silent_since: HashMap<String, Instant>,
     known_output_uids: Vec<String>,
     known_input_uids: Vec<String>,
     started_at: Instant,
@@ -144,7 +169,8 @@ impl Engine {
         output_uids.sort();
         if output_uids != self.known_output_uids {
             self.known_output_uids = output_uids.clone();
-            if let Some(top) = top_priority(&settings.output_priority, &output_uids) {
+            let bluetooth_uids: Vec<String> = outputs.iter().filter(|device| devices::is_bluetooth(device.transport)).map(|device| device.uid.clone()).collect();
+            if let Some(top) = top_output(&settings.output_priority, &bluetooth_uids, &output_uids) {
                 if let Some(device) = outputs.iter().find(|device| &device.uid == top) {
                     if devices::default_output().ok() != Some(device.id) {
                         self.log(&format!("output priority: switching to {}", device.name));
@@ -206,6 +232,8 @@ impl Engine {
         for (key, app) in &apps {
             // The first device of a tap is its clock: wired before wireless.
             let device_uids = devices::wired_first(&target_outputs(&app.output, &present_uids, &default_uid), &outputs);
+            let clock_device = outputs.iter().find(|device| device_uids.first() == Some(&device.uid));
+            let sample_rate = clock_device.map_or(0.0, |device| devices::sample_rate(device.id));
             let app_output_gain = output_gain(settings, &device_uids, &outputs);
             let gain = app.gain() * app_output_gain;
             let needs_tap = app.needs_tap() || app_output_gain != 1.0;
@@ -231,10 +259,10 @@ impl Engine {
 
             // A tap plays on the devices it was built for. If they changed (the default output moved, a device
             // was plugged in or the user picked others), start over now instead of playing on the old ones.
-            if self.taps.get(key).is_some_and(|running| running.device_uids != device_uids) {
+            if self.taps.get(key).is_some_and(|running| running.device_uids != device_uids || running.sample_rate != sample_rate) {
                 self.taps.remove(key);
                 self.at_unity_since.remove(key);
-                self.log(&format!("tap off  {key} (output devices changed)"));
+                self.log(&format!("tap off  {key} (output devices or sample rate changed)"));
             }
 
             if !needs_tap {
@@ -242,6 +270,20 @@ impl Engine {
                 continue;
             }
             self.at_unity_since.remove(key);
+
+            if can_release_silent_tap(&matching, gain, app.follows_default_output()) {
+                if !self.taps.contains_key(key) {
+                    continue; // nothing to hear yet
+                }
+                let since = *self.silent_since.entry(key.clone()).or_insert_with(Instant::now);
+                if since.elapsed() >= KEEP_SILENT_TAP_FOR {
+                    self.taps.remove(key);
+                    self.log(&format!("tap off  {key} (silent)"));
+                    continue;
+                }
+            } else {
+                self.silent_since.remove(key);
+            }
 
             if let Some(running) = self.taps.get(key) {
                 // Helpers that quit are harmless. Only a new process needs a new tap.
@@ -260,7 +302,7 @@ impl Engine {
                 Ok(tap) => {
                     self.log(&format!("tap on   {key} ({} processes, {} devices), gain {:.2}", process_ids.len(), device_uids.len(), gain));
                     self.retry_after.remove(key);
-                    self.taps.insert(key.clone(), RunningTap { tap, process_ids, device_uids });
+                    self.taps.insert(key.clone(), RunningTap { tap, process_ids, device_uids, sample_rate });
                 }
                 Err(message) => {
                     self.log(&format!("tap FAILED {key}: {message}"));
@@ -272,10 +314,11 @@ impl Engine {
 }
 
 pub fn run(settings_path: &Path, quit: &AtomicBool) -> Result<(), String> {
-    let mut engine = Engine { taps: HashMap::new(), output_uid: None, retry_after: HashMap::new(), at_unity_since: HashMap::new(), known_output_uids: Vec::new(), known_input_uids: Vec::new(), started_at: Instant::now() };
+    let mut engine = Engine { taps: HashMap::new(), output_uid: None, retry_after: HashMap::new(), at_unity_since: HashMap::new(), silent_since: HashMap::new(), known_output_uids: Vec::new(), known_input_uids: Vec::new(), started_at: Instant::now() };
     let mut settings = settings::load(settings_path)?;
     let mut settings_modified: Option<SystemTime> = None;
     engine.log(&format!("running, settings: {}", settings_path.display()));
+    let _ = ENGINE_THREAD.set(std::thread::current());
 
     let mut last_scan = Instant::now() - CHECK_EVERY;
     while !quit.load(Ordering::SeqCst) {
@@ -295,11 +338,17 @@ pub fn run(settings_path: &Path, quit: &AtomicBool) -> Result<(), String> {
             settings_modified = modified;
         }
         if settings_changed || last_scan.elapsed() >= CHECK_EVERY {
-            engine.sync(&settings);
-            engine.apply_device_priority(&settings);
+            // This thread has no run loop, so nothing else frees what Core Audio autoreleases.
+            autoreleasepool(|_| {
+                engine.sync(&settings);
+                engine.apply_device_priority(&settings);
+            });
             last_scan = Instant::now();
         }
-        std::thread::sleep(SETTINGS_CHECK_EVERY);
+        if settings_changed {
+            std::thread::sleep(AFTER_SETTINGS_CHANGE);
+        }
+        std::thread::park_timeout(CHECK_EVERY);
     }
 
     engine.log("stopping, releasing all taps");
@@ -371,6 +420,16 @@ mod tests {
         let not_playing_yet = process(false, vec![]);
         assert_eq!(leave_untapped_reason(&[&not_playing_yet], &[10], true), None);
         assert_eq!(leave_untapped_reason(&[], &[10], true), None);
+    }
+
+    #[test]
+    fn only_a_silent_app_at_full_volume_on_the_default_output_can_lose_its_tap() {
+        let playing = process(false, vec![10]);
+        let silent = AudioProcess { is_playing: false, ..process(false, vec![10]) };
+        assert!(can_release_silent_tap(&[&silent], 1.0, true));
+        assert!(!can_release_silent_tap(&[&silent, &playing], 1.0, true));
+        assert!(!can_release_silent_tap(&[&silent], 0.0, true)); // muted
+        assert!(!can_release_silent_tap(&[&silent], 1.0, false)); // routed
     }
 
     #[test]

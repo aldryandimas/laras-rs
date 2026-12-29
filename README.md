@@ -71,7 +71,7 @@ and drag the app to `/Applications`. The app is not notarized, so the first time
 - Switch the output and the mic from the popover. The list only shows up when external gear is plugged in. Picking an
   output moves every app with it: the Out button pins of all apps are reset to System Audio.
 - Device priority: the device you pick last goes to the top. Plug something in or pull it out and Laras switches to the
-  top device that is present. You can reorder the list in Settings.
+  top device that is present. A connected Bluetooth output wins over the list. You can reorder the list in Settings.
 - Software volume for outputs that have no volume control, like an HDMI TV or a Multi-Output device. It scales every
   app on that output, also apps you sent there with the Out button. A Multi-Output also lists its devices, each with its own volume.
 - F10, F11 and F12 control that volume (mute, down, up), with a small panel showing the result. Outputs that have a
@@ -106,7 +106,7 @@ device, mic and device volume go straight to Core Audio.
   (unless you sent them to chosen devices yourself).
 - An app sent to several devices gets one aggregate device with all of them. The first device is the clock (a wired device before a Bluetooth or AirPlay one), the others
   are drift-compensated, and the EQ and gain run once for all.
-- Devices are polled every 500 ms.
+- Devices are polled once a second.
 
 ## Command line
 
@@ -121,7 +121,7 @@ $B list                          # processes that talk to Core Audio, find the b
 $B devices                       # outputs and mics
 $B run                           # the engine without the UI, Ctrl-C to stop
 
-# from another terminal; a running engine picks it up within half a second
+# from another terminal; a running engine picks it up within a second
 $B set com.ardia.browser 0.5     # volume 0.0 to 1.0
 $B mute com.ardia.browser
 $B unmute com.ardia.browser

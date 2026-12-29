@@ -46,10 +46,13 @@ pub fn kind_for_transport(transport: u32) -> DeviceKind {
     }
 }
 
+pub fn is_bluetooth(transport: u32) -> bool {
+    transport == kAudioDeviceTransportTypeBluetooth || transport == kAudioDeviceTransportTypeBluetoothLE
+}
+
 /// Bluetooth and AirPlay run late and drift, so they must not be the clock of a multi-device tap.
 pub fn is_wireless(transport: u32) -> bool {
-    transport == kAudioDeviceTransportTypeBluetooth
-        || transport == kAudioDeviceTransportTypeBluetoothLE
+    is_bluetooth(transport)
         || transport == kAudioDeviceTransportTypeAirPlay
 }
 
@@ -67,6 +70,13 @@ pub fn wired_first(uids: &[String], known_devices: &[Device]) -> Vec<String> {
     }
     wired.extend(wireless);
     wired
+}
+
+/// Puts Bluetooth devices before the others, otherwise keeps the order. This is the order the output list shows.
+pub fn bluetooth_first(uids: &[String], known_devices: &[Device]) -> Vec<String> {
+    let mut ordered = uids.to_vec();
+    ordered.sort_by_key(|uid| !known_devices.iter().any(|device| &device.uid == uid && is_bluetooth(device.transport)));
+    ordered
 }
 
 fn system_object() -> AudioObjectID {
@@ -131,6 +141,11 @@ pub fn set_default_input(id: AudioObjectID) -> Result<(), String> {
     write_property(system_object(), kAudioHardwarePropertyDefaultInputDevice, kAudioObjectPropertyScopeGlobal, id)
 }
 
+/// Changes under a running tap, e.g. a Bluetooth headset drops to 16 kHz when its mic opens.
+pub fn sample_rate(id: AudioObjectID) -> f64 {
+    read_property(id, kAudioDevicePropertyNominalSampleRate).unwrap_or(0.0)
+}
+
 /// 0.0 to 1.0, or None when the device has no volume control (some HDMI screens).
 pub fn volume(id: AudioObjectID) -> Option<f32> {
     read_scoped_property::<f32>(id, VIRTUAL_MAIN_VOLUME, kAudioObjectPropertyScopeOutput).ok()
@@ -167,6 +182,17 @@ mod tests {
         ];
         let uids: Vec<String> = ["pods", "tv", "speaker", "cam"].map(String::from).to_vec();
         assert_eq!(wired_first(&uids, &known), ["tv", "cam", "pods", "speaker"]);
+    }
+
+    #[test]
+    fn bluetooth_devices_go_first_and_keep_their_order() {
+        let known = [
+            device("mac", kAudioDeviceTransportTypeBuiltIn),
+            device("buds", kAudioDeviceTransportTypeBluetooth),
+            device("speaker", kAudioDeviceTransportTypeBluetoothLE),
+        ];
+        let uids: Vec<String> = ["mac", "buds", "gone", "speaker"].map(String::from).to_vec();
+        assert_eq!(bluetooth_first(&uids, &known), ["buds", "speaker", "mac", "gone"]);
     }
 
     #[test]
