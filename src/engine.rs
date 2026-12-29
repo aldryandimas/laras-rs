@@ -95,10 +95,17 @@ pub fn has_visible_text(name: &str) -> bool {
 /// Why an app must be left alone right now, or None when it is safe to tap.
 /// `follows_default` is false for an app the user sent to chosen devices: it is moved on purpose,
 /// so playing somewhere else than the default output is expected.
-fn leave_untapped_reason(processes: &[&AudioProcess], allowed_output_ids: &[AudioObjectID], follows_default: bool) -> Option<&'static str> {
+/// `volume_changed` is true when the user turned this app down, up or off.
+fn leave_untapped_reason(
+    processes: &[&AudioProcess],
+    allowed_output_ids: &[AudioObjectID],
+    follows_default: bool,
+    volume_changed: bool,
+) -> Option<&'static str> {
     // An app that records while it plays is on a call. Re-rendering its sound through our aggregate delays it
     // past what macOS echo cancellation expects, and macOS then ducks the call very quiet (FineTune #501, #483).
-    if processes.iter().any(|process| process.is_capturing) {
+    // A volume the user set on purpose is worth that risk. An EQ or the software output volume alone is not.
+    if !volume_changed && processes.iter().any(|process| process.is_capturing) {
         return Some("on a call");
     }
     if !follows_default {
@@ -241,7 +248,7 @@ impl Engine {
             let mut process_ids: Vec<AudioObjectID> = matching.iter().map(|process| process.object_id).collect();
             process_ids.sort();
 
-            if let Some(reason) = leave_untapped_reason(&matching, &allowed_output_ids, app.follows_default_output()) {
+            if let Some(reason) = leave_untapped_reason(&matching, &allowed_output_ids, app.follows_default_output(), app.gain() != 1.0) {
                 self.at_unity_since.remove(key);
                 if self.taps.remove(key).is_some() {
                     self.log(&format!("tap off  {key} ({reason}, left untouched)"));
@@ -393,33 +400,39 @@ mod tests {
     #[test]
     fn an_app_that_records_is_on_a_call_and_stays_untapped() {
         let on_call = process(true, vec![10]);
-        assert_eq!(leave_untapped_reason(&[&on_call], &[10], true), Some("on a call"));
+        assert_eq!(leave_untapped_reason(&[&on_call], &[10], true, false), Some("on a call"));
         let only_playing = process(false, vec![10]);
-        assert_eq!(leave_untapped_reason(&[&only_playing], &[10], true), None);
+        assert_eq!(leave_untapped_reason(&[&only_playing], &[10], true, false), None);
+    }
+
+    #[test]
+    fn an_app_on_a_call_is_tapped_when_the_user_changed_its_volume() {
+        let on_call = process(true, vec![10]);
+        assert_eq!(leave_untapped_reason(&[&on_call], &[10], true, true), None);
     }
 
     #[test]
     fn an_app_playing_to_another_device_stays_untapped() {
         let hidden_usb = process(false, vec![99]);
-        assert!(leave_untapped_reason(&[&hidden_usb], &[10], true).is_some());
+        assert!(leave_untapped_reason(&[&hidden_usb], &[10], true, false).is_some());
         // one helper on the default output is enough: the tap hears that one
         let helper_on_default = process(false, vec![10]);
-        assert_eq!(leave_untapped_reason(&[&hidden_usb, &helper_on_default], &[10], true), None);
+        assert_eq!(leave_untapped_reason(&[&hidden_usb, &helper_on_default], &[10], true, false), None);
     }
 
     #[test]
     fn an_app_sent_to_chosen_devices_may_play_anywhere_but_is_still_left_alone_on_a_call() {
         let elsewhere = process(false, vec![99]);
-        assert_eq!(leave_untapped_reason(&[&elsewhere], &[10], false), None);
+        assert_eq!(leave_untapped_reason(&[&elsewhere], &[10], false, false), None);
         let on_call = process(true, vec![99]);
-        assert_eq!(leave_untapped_reason(&[&on_call], &[10], false), Some("on a call"));
+        assert_eq!(leave_untapped_reason(&[&on_call], &[10], false, false), Some("on a call"));
     }
 
     #[test]
     fn an_app_with_unknown_devices_is_tapped_as_before() {
         let not_playing_yet = process(false, vec![]);
-        assert_eq!(leave_untapped_reason(&[&not_playing_yet], &[10], true), None);
-        assert_eq!(leave_untapped_reason(&[], &[10], true), None);
+        assert_eq!(leave_untapped_reason(&[&not_playing_yet], &[10], true, false), None);
+        assert_eq!(leave_untapped_reason(&[], &[10], true, false), None);
     }
 
     #[test]

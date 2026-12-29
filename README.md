@@ -102,7 +102,7 @@ device, mic and device volume go straight to Core Audio.
   app is back at 100%.
 - A volume within 3% of 100% snaps to 100%.
 - Per tap the order is EQ, then gain (smoothed over 30 ms), then the soft limiter.
-- Apps that are on a call are left alone, and so are apps that play to another device than the default output
+- Apps that are on a call are left alone unless you changed their volume or muted them, and so are apps that play to another device than the default output
   (unless you sent them to chosen devices yourself).
 - An app sent to several devices gets one aggregate device with all of them. The first device is the clock (a wired device before a Bluetooth or AirPlay one), the others
   are drift-compensated, and the EQ and gain run once for all.
