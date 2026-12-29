@@ -562,6 +562,7 @@ impl Controller {
 
     fn quit(&self) {
         QUIT.store(true, Ordering::SeqCst);
+        engine::wake();
         // Wait for the engine so every tap is released before we exit.
         if let Some(handle) = self.ivars().engine_thread.borrow_mut().take() {
             let _ = handle.join();

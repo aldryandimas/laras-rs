@@ -106,7 +106,7 @@ device, mic and device volume go straight to Core Audio.
   (unless you sent them to chosen devices yourself).
 - An app sent to several devices gets one aggregate device with all of them. The first device is the clock (a wired device before a Bluetooth or AirPlay one), the others
   are drift-compensated, and the EQ and gain run once for all.
-- Devices are polled every 500 ms.
+- Devices are polled once a second.
 
 ## Command line
 
@@ -121,7 +121,7 @@ $B list                          # processes that talk to Core Audio, find the b
 $B devices                       # outputs and mics
 $B run                           # the engine without the UI, Ctrl-C to stop
 
-# from another terminal; a running engine picks it up within half a second
+# from another terminal; a running engine picks it up within a second
 $B set com.ardia.browser 0.5     # volume 0.0 to 1.0
 $B mute com.ardia.browser
 $B unmute com.ardia.browser

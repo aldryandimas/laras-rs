@@ -12,7 +12,7 @@
 //   laras-rs route <bundle> default|single <uid>|multi <uid>...   which output devices the app plays on
 //   laras-rs reset <bundle>          back to normal, forget the app
 //
-// set/mute/boost only edit settings.json. A running engine picks the change up within half a second.
+// set/mute/boost only edit settings.json. A running engine picks the change up within a second.
 
 mod audio;
 mod devices;

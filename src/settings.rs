@@ -272,7 +272,9 @@ pub fn save(path: &Path, settings: &Settings) -> Result<(), String> {
     let text = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
     let temp_path = path.with_extension("json.tmp");
     fs::write(&temp_path, text).map_err(|e| format!("writing {}: {e}", temp_path.display()))?;
-    fs::rename(&temp_path, path).map_err(|e| format!("renaming settings file: {e}"))
+    fs::rename(&temp_path, path).map_err(|e| format!("renaming settings file: {e}"))?;
+    crate::engine::wake();
+    Ok(())
 }
 
 #[cfg(test)]
